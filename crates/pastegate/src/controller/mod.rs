@@ -147,6 +147,7 @@ pub enum Message {
 enum Topic {
     Config,
     Gates,
+    Windows,
     Access,
     Stuck,
     Leak,
@@ -206,6 +207,11 @@ pub struct Controller<M, S> {
     last: Last,
     /// The change count that the engine was told about.
     told: Option<isize>,
+    /// The change count when control began. Nobody knows when that copy was
+    /// made, so no timed window covers it.
+    found: isize,
+    /// The timed windows, while the file with them could not be written.
+    unsaved: Option<PerDirection<Option<Window>>>,
     /// A local copy whose types are read again soon.
     settling: Option<(Change, Mono)>,
     held: PerDirection<Option<Held>>,
@@ -268,6 +274,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 at: now.mono,
             },
             told: None,
+            found: isize::MIN,
+            unsaved: None,
             settling: None,
             held: PerDirection::default(),
             share: None,
@@ -449,10 +457,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         // An allowed item from before is older than this one.
         self.jobs.retain(|job| !matches!(job, Job::Deliver(_)));
         self.notice = None;
-        let event = Event::Copied {
-            direction: Direction::Incoming,
-            item: facts::of_change(&change),
-        };
+        let event = self.new_item(Direction::Incoming, &change);
         self.feed_copy(now, event, change);
     }
 
@@ -478,14 +483,20 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         {
             self.feed(now, Event::Reject(held.id));
         }
-        let event = Event::Copied {
-            direction: Direction::Outgoing,
-            item: facts::of_change(&change),
-        };
+        let event = self.new_item(Direction::Outgoing, &change);
         let count = change.count;
         self.feed_copy(now, event, change);
         if self.held.outgoing.is_some() || self.needs_earlier() {
             self.jobs.push_back(Job::Read(count));
+        }
+    }
+
+    fn new_item(&self, direction: Direction, change: &Change) -> Event {
+        let item = facts::of_change(change);
+        if change.count <= self.found {
+            Event::Found { direction, item }
+        } else {
+            Event::Copied { direction, item }
         }
     }
 
@@ -799,6 +810,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 Effect::CancelWake => self.wake = None,
                 Effect::Enforce => {
                     self.state = State::Running;
+                    // Before the incoming gate opens, so an arrival is new.
+                    self.found = self.mac.count();
                     self.set_gates();
                     self.told = None;
                     self.jobs.push_back(Job::Look);
@@ -810,9 +823,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                     self.jobs.retain(|job| matches!(job, Job::TakeOff { .. }));
                 }
                 Effect::WindowsChanged(windows) => {
-                    if let Err(error) = StateFile::new(self.paths.state()).save(&windows) {
-                        self.notice = Some(format!("The timed window ends at a restart: {error}."));
-                    }
+                    self.save_windows(windows);
                     self.set_gates();
                 }
                 Effect::ShowConfigError(error) => {
@@ -965,6 +976,26 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         if open { Gate::Open } else { Gate::Closed }
     }
 
+    /// The file decides about the windows after a restart, so a failure is shown
+    /// and tried again.
+    fn save_windows(&mut self, windows: PerDirection<Option<Window>>) {
+        match StateFile::new(self.paths.state()).save(&windows) {
+            Ok(()) => {
+                self.unsaved = None;
+                self.problems.remove(&Topic::Windows);
+            }
+            Err(error) => {
+                self.unsaved = Some(windows);
+                self.problems.insert(
+                    Topic::Windows,
+                    format!(
+                        "The timed windows could not be saved, and PasteGate tries again: {error}. If it restarts before that, a window you ended can open again, and a window you opened can be gone."
+                    ),
+                );
+            }
+        }
+    }
+
     /// Sets what differs. Somebody else can change the settings at any time.
     fn set_gates(&mut self) {
         if self.state != State::Running {
@@ -998,6 +1029,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
 
     fn check(&mut self, now: Now) {
         self.set_gates();
+        if let Some(windows) = self.unsaved.take() {
+            self.save_windows(windows);
+        }
         if mark_of(&self.paths.config()) != self.file {
             self.reload(now);
         }

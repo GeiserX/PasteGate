@@ -155,7 +155,7 @@ What PasteGate cannot prevent:
 - If the process is killed in those 0.3 seconds, the outgoing gate stays open until the next start.
 - After a kill at any other time, the outgoing gate stays closed until the next start or `pastegate reset`.
 - The clipboard is empty after a removed arrival when the earlier content is not known. That is the case when macOS refuses the read, or when the earlier content came from another device before PasteGate started.
-- At a start and after a resume, the content on the clipboard counts as a new copy. If it came from another device and must not cross, PasteGate removes it.
+- At a start and after a resume, PasteGate decides about the content on the clipboard. If it came from another device and must not cross, PasteGate removes it.
 - The source app is the app in front at the time of the copy. A copy made by a program in the background gets the wrong name.
 - A file promise, which an app delivers only on this Mac, is not shared.
 - Other data that an app delivers only later can be lost when a copy is written again.

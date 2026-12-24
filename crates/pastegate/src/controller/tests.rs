@@ -1044,6 +1044,103 @@ fn a_window_opens_both_gates_for_its_time_only() {
     assert_eq!(test.on_mac(), "after");
 }
 
+#[test]
+fn a_window_does_not_cover_what_was_there_at_the_start_or_after_a_pause() {
+    for resume in [false, true] {
+        for direction in Direction::ALL {
+            let mut test = Test::new("never", "never");
+            let open = Command::Open {
+                direction: None,
+                minutes: 5,
+            };
+            test.command(open).unwrap();
+            test.run(3_000);
+            if resume {
+                test.command(Command::Pause).unwrap();
+                test.run(5_000);
+                assert_eq!(test.status().state, State::Paused);
+            } else {
+                test.kill();
+            }
+            {
+                let mut world = test.world.borrow_mut();
+                // Nobody offers it: only what the app does counts here.
+                world.gates.outgoing = Gate::Closed;
+                match direction {
+                    Direction::Incoming => world.put(Origin::Remote, marked("found", REMOTE)),
+                    Direction::Outgoing => world.put(Origin::Local, text("found")),
+                };
+            }
+            if resume {
+                test.command(Command::Resume).unwrap();
+            } else {
+                test.launch();
+            }
+            let status = test.status();
+            assert!(status.side(direction).window_ends_ms.is_some());
+            test.run(10_000);
+            let crossed = test.crossed(direction, "found");
+            assert!(!crossed, "{direction:?}, resume: {resume}");
+
+            // The window still covers a new copy.
+            test.copies(direction, "new");
+            test.run(5_000);
+            let crossed = test.crossed(direction, "new");
+            assert!(crossed, "{direction:?}, resume: {resume}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_made_before_the_first_look_is_new() {
+    let mut test = Test::new("never", "never");
+    test.command(Command::Open {
+        direction: None,
+        minutes: 5,
+    })
+    .unwrap();
+    test.run(3_000);
+    test.kill();
+    test.launch();
+    test.copy("new");
+    test.run(5_000);
+    assert!(test.crossed(Direction::Outgoing, "new"));
+}
+
+#[test]
+fn a_window_that_could_not_be_saved_is_shown_and_saved_later() {
+    let mut test = Test::new("never", "never");
+    test.command(Command::Open {
+        direction: None,
+        minutes: 5,
+    })
+    .unwrap();
+    test.run(1_000);
+    let file = test.paths().state();
+    let window_open = std::fs::read(&file).unwrap();
+    // A folder with this name cannot be replaced by a file.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    test.command(Command::End { direction: None }).unwrap();
+    assert_eq!(test.gates(), (Gate::Closed, Gate::Closed), "closed anyway");
+    test.run(3_000);
+    let problems = test.status().problems;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("a window you ended can open again"),
+        "{problems:?}"
+    );
+
+    // As it would be after a failed write: the old file is still there.
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, window_open).unwrap();
+    test.run(1_500);
+    assert_eq!(test.status().problems, Vec::<String>::new());
+    test.kill();
+    test.launch();
+    assert!(test.status().outgoing.window_ends_ms.is_none());
+}
+
 // ---- The configuration ----
 
 #[test]
