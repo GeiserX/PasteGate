@@ -21,7 +21,21 @@ Each direction has one default policy.
 | `delay` | The copy crosses after a set time, unless the user cancels or copies something else. |
 | `manual` | The copy crosses only when the user presses the hotkey, the menu item or runs the command. |
 
-A **timed window** sets one or both directions to `always` for N minutes. Then the earlier policy returns. A window survives an app restart, and it ends at its original time.
+A **timed window** sets one or both directions to `always` for N minutes. Then the earlier policy returns. A window lasts 1 minute to 24 hours. It survives an app restart, and it ends at its original time.
+
+- A window covers only copies made while it is open. A copy that was already waiting keeps waiting.
+- A clock set forward past the end closes the window. A clock set back does not extend it: the window also ends when its real length has passed.
+- After a restart, PasteGate drops a stored window when the clock shows a time before the window was opened. Closed is the safe side.
+
+## Waiting copies
+
+Each direction holds at most one copy. Every copy gets a new number, and an answer counts only for the number it was given for.
+
+- A new copy replaces the one that waits in the same direction. The old one does not cross.
+- A "yes" that comes after the timeout does nothing. A cancel wins when it comes at the same moment as the end of a delay.
+- The hotkey, the menu item and the command release only a copy that waits under `manual`. They do not answer a prompt or shorten a delay.
+- When the configuration changes, a waiting copy keeps waiting only if the same policy still applies to it. Otherwise it does not cross, and the user copies again. The change itself never releases it.
+- Timeouts and delays use a clock that does not follow changes to the system time and that keeps counting while the Mac sleeps.
 
 ## Rules
 
@@ -29,27 +43,56 @@ Rules are checked from top to bottom. The first match decides. Without a match, 
 
 - direction
 - content kind: text, link, image, file, other
-- source app (outgoing only, by bundle id)
+- source app (outgoing only, by bundle id, upper and lower case are the same)
 - size
-- text pattern (regular expression)
+- text pattern (regular expression, for text and links only)
 
-Content marked as concealed or transient by the source app, such as a password manager, never crosses. The user can switch off this protection, but only with an explicit setting.
+All conditions of a rule must fit.
+
+**Facts that are not known yet.** An incoming copy may first be known only by its content types. If a rule fits so far but needs a fact that is missing, such as the size or the text, the copy is held. No later rule, timed window or default decides in its place. When the fact arrives, the rules run again. If it never arrives, the copy never crosses. If one condition is known to fail, the rule is skipped, even when other facts are missing. For example, a text pattern never holds an image.
+
+Content marked as concealed or transient by the source app, such as a password manager, never crosses. The user can switch off this protection, but only with an explicit setting. Then the rules and policies decide, as for any other content. Until PasteGate knows whether the content is marked, the copy is held.
 
 ## Order of decision
 
 1. Paused: PasteGate does nothing, and the state it found at start applies.
-2. Concealed or transient content: block.
-3. First matching rule.
-4. Active timed window.
-5. Default policy for the direction.
+2. No valid configuration was ever read: block.
+3. Concealed or transient content: block.
+4. First matching rule.
+5. Active timed window.
+6. Default policy for the direction.
 
 A timed window does not override a rule, so a rule that blocks an app keeps blocking it.
 
+A pause drops the copies that wait. They do not come back on resume. PasteGate never starts paused. After a resume it looks at the clipboard again, as if its content was just copied.
+
 ## Configuration
 
-One TOML file, `~/Library/Application Support/PasteGate/config.toml`. The settings window and the command-line tool edit the same file, and PasteGate reloads it when it changes. An invalid file never opens a direction: PasteGate keeps the last valid configuration and shows the error. If there is none, both directions are `never`.
+One TOML file, `~/Library/Application Support/PasteGate/config.toml`. The settings window and the command-line tool edit the same file, and PasteGate reloads it when it changes. An invalid file never opens a direction: PasteGate keeps the last valid configuration and shows the error. If there is none, both directions are `never`, and a timed window does not open them, because the rules are not known.
 
-Ready-made presets: *From iPhone only* (default), *To iPhone only*, *Ask both ways*, *Everything*, *Nothing*.
+```toml
+incoming = "always"          # required: always, never, ask, delay or manual
+outgoing = "never"           # required
+ask_timeout_seconds = 30     # 1 to 3600
+delay_seconds = 10           # 1 to 3600
+allow_concealed = false      # true lets concealed and transient content through
+
+[[rules]]
+direction = "outgoing"       # incoming or outgoing; left out: both
+app = "com.example.editor"   # needs direction = "outgoing"
+kind = "text"                # text, link, image, file or other
+min_bytes = 1                # these sizes are included
+max_bytes = 100000
+pattern = '\d{6}'
+policy = "never"             # required
+```
+
+- An unknown key is an error. So is a rule without a condition, and a rule whose conditions exclude each other, such as `kind = "image"` with a `pattern`.
+- On the first run PasteGate writes the file with the default preset. If the file disappears later, that counts as an invalid file.
+- A write replaces the whole file in one step and keeps the user's comments. Two writers take turns with a lock file, `config.lock`.
+- The timed windows are kept in a separate file, `state.toml`. If it is damaged, there are no windows.
+
+Ready-made presets: *From iPhone only* (default), *To iPhone only*, *Ask both ways*, *Everything*, *Nothing*. A preset sets the two default policies and leaves the rules and the other settings alone.
 
 ## Parts
 
@@ -67,7 +110,7 @@ Another language is allowed only for something Rust cannot do.
 
 - No network connections, analytics or accounts.
 - PasteGate keeps no clipboard history. An item held for a decision lives in memory only.
-- Logs never contain clipboard contents, only the kind, the size and the decision.
+- Logs never contain clipboard contents, only the kind, the size and the decision. The source app is left out too.
 
 ## Open question
 

@@ -1,0 +1,26 @@
+[package]
+name = "pastegate-core"
+description = "Configuration, rules and the decision state machine of PasteGate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Text patterns in rules. Matching time is linear, so a rule cannot hang the app.
+regex = "1.13"
+# Turns the TOML into typed values and rejects unknown keys.
+serde = { version = "1", features = ["derive"] }
+# Temporary file plus rename, for atomic writes.
+tempfile = "3.27"
+# Reads the TOML, and edits it without losing the user's comments.
+toml_edit = { version = "0.25", features = ["serde"] }
+
+[dev-dependencies]
+# Random event sequences for the invariants.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true
