@@ -15,6 +15,7 @@ use proptest::{collection::vec, prelude::*, sample::select};
 #[derive(Debug, Clone)]
 enum Step {
     Copy(Direction, Item),
+    Find(Direction, Item),
     /// About the nth-last item: 0 is the newest.
     Describe(usize, Item),
     Approve(usize),
@@ -73,6 +74,7 @@ fn item() -> impl Strategy<Value = Item> {
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         5 => (direction(), item()).prop_map(|(direction, item)| Step::Copy(direction, item)),
+        1 => (direction(), item()).prop_map(|(direction, item)| Step::Find(direction, item)),
         3 => (0..4usize, item()).prop_map(|(back, item)| Step::Describe(back, item)),
         4 => (0..4usize).prop_map(Step::Approve),
         1 => (0..4usize).prop_map(Step::Reject),
@@ -112,6 +114,7 @@ impl Run {
         let nth = |back: usize| self.ids.iter().rev().nth(back).copied();
         Some(match step {
             Step::Copy(direction, item) => Event::Copied { direction, item },
+            Step::Find(direction, item) => Event::Found { direction, item },
             Step::Describe(back, item) => Event::Described {
                 id: nth(back)?,
                 item,
@@ -392,16 +395,17 @@ proptest! {
         late in item(),
     ) {
         let mut run = Run::new(LOADED[config].clone());
+        let mut undisturbed = Run::new(LOADED[config].clone());
         let mut over = Vec::new();
         // A step without a target moves only the clock. The last tick tells the
         // engine, so that no deadline is open when the late answers come.
         for step in before.into_iter().chain([(0, 0, Step::Tick)]) {
+            undisturbed.take(step.clone());
             over.extend(run.take(step).iter().filter_map(|effect| match effect {
                 Effect::Allow { id, .. } | Effect::Block { id, .. } => Some(*id),
                 _ => None,
             }));
         }
-        let mut undisturbed = Run { engine: run.engine.clone(), now: run.now, ids: run.ids.clone() };
         for id in over {
             for event in [
                 Event::Approve(id),

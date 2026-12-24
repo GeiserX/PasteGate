@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::{
     config::{Config, ConfigError, Policy},
     item::{AppId, Direction, Fact, Item, ItemId, Kind, Marking, PerDirection},
@@ -12,6 +14,15 @@ pub enum Event {
     /// for `Incoming`. The effects carry the id the item got. A copy that
     /// PasteGate itself put on the clipboard is not an event.
     Copied {
+        /// Which way it wants to travel.
+        direction: Direction,
+        /// What is known so far.
+        item: Item,
+    },
+    /// What was already on the clipboard when [`Effect::Enforce`] came. Nobody
+    /// knows when it was copied, so no timed window covers it. Everything else
+    /// is as for `Copied`.
+    Found {
         /// Which way it wants to travel.
         direction: Direction,
         /// What is known so far.
@@ -102,7 +113,7 @@ pub enum Effect {
     /// No wake-up is needed any more.
     CancelWake,
     /// Start to control Universal Clipboard, after a start or a resume.
-    /// Report what is on the clipboard now as a new copy.
+    /// Report what is on the clipboard now as [`Event::Found`].
     Enforce,
     /// Stop, and put Universal Clipboard back as it was found at start.
     Suspend,
@@ -159,19 +170,33 @@ enum Verdict {
     Hold(Hold),
 }
 
+/// A copy with everything that was settled when it was made. What comes later, a
+/// window or a new time in the configuration, does not apply to it.
 #[derive(Debug, Clone)]
-struct Held {
+struct Tracked {
     id: ItemId,
     item: Item,
-    /// The serial of the window that was open when the item was copied. A window that opens
-    /// later does not cover it.
-    copied_in: Option<u64>,
+    /// The serial of the window that covers it.
+    window: Option<u64>,
+    ask_timeout: Duration,
+    delay: Duration,
+}
+
+#[derive(Debug)]
+struct Held {
+    copy: Tracked,
     hold: Hold,
     deadline: Option<Mono>,
 }
 
-/// The decision state machine.
-#[derive(Debug, Clone)]
+/// The decision state machine. It cannot be cloned, because two copies could
+/// both release the item that waits:
+///
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<pastegate_core::Engine>();
+/// ```
+#[derive(Debug)]
 pub struct Engine {
     config: Option<Config>,
     config_rejected: bool,
@@ -264,36 +289,24 @@ impl Engine {
     fn apply_event(&mut self, now: Now, event: Event, effects: &mut Vec<Effect>) {
         match event {
             Event::Copied { direction, item } => {
-                self.block(direction, Reason::Replaced, effects);
-                if self.paused {
-                    return;
-                }
-                let id = ItemId(next_serial());
-                let copied_in = self.window_serial(direction);
-                let verdict = self.decide(direction, &item, copied_in);
-                self.carry_out(direction, id, item, copied_in, verdict, now, effects);
+                let window = self.window_serial(direction);
+                self.arrive(now, direction, item, window, effects);
             }
+            Event::Found { direction, item } => self.arrive(now, direction, item, None, effects),
             Event::Described { id, item } => {
                 let Some(direction) = self.direction_of(id) else {
                     return;
                 };
-                let Some(held) = self.held.get_mut(direction) else {
+                let (Some(held), Some(config)) = (self.held.get_mut(direction), &self.config)
+                else {
                     return;
                 };
-                held.item.learn(item);
-                let held = held.clone();
-                let verdict = self.decide(direction, &held.item, held.copied_in);
-                if verdict != Verdict::Hold(held.hold) {
+                held.copy.item.learn(item);
+                let (copy, hold) = (held.copy.clone(), held.hold);
+                let verdict = self.decide(config, direction, &copy);
+                if verdict != Verdict::Hold(hold) {
                     self.release_hold(direction, effects);
-                    self.carry_out(
-                        direction,
-                        id,
-                        held.item,
-                        held.copied_in,
-                        verdict,
-                        now,
-                        effects,
-                    );
+                    self.carry_out(now, direction, copy, verdict, effects);
                 }
             }
             Event::Approve(id) => {
@@ -352,13 +365,43 @@ impl Engine {
         }
     }
 
-    /// The order of decision. The caller handles the pause.
-    fn decide(&self, direction: Direction, item: &Item, copied_in: Option<u64>) -> Verdict {
+    /// A new item, covered by the window with this serial.
+    fn arrive(
+        &mut self,
+        now: Now,
+        direction: Direction,
+        item: Item,
+        window: Option<u64>,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.block(direction, Reason::Replaced, effects);
+        if self.paused {
+            return;
+        }
+        let id = ItemId(next_serial());
         let Some(config) = &self.config else {
-            return Verdict::Block(Reason::NoConfig);
+            let reason = Reason::NoConfig;
+            return effects.push(Effect::Block {
+                id,
+                direction,
+                reason,
+            });
         };
+        let copy = Tracked {
+            id,
+            item,
+            window,
+            ask_timeout: config.ask_timeout,
+            delay: config.delay,
+        };
+        let verdict = self.decide(config, direction, &copy);
+        self.carry_out(now, direction, copy, verdict, effects);
+    }
+
+    /// The order of decision, after the pause and the missing configuration.
+    fn decide(&self, config: &Config, direction: Direction, copy: &Tracked) -> Verdict {
         if !config.allow_concealed {
-            match item.marking {
+            match copy.item.marking {
                 Marking::Concealed | Marking::Transient => {
                     return Verdict::Block(Reason::Protected);
                 }
@@ -367,31 +410,29 @@ impl Engine {
             }
         }
         for (index, rule) in config.rules.iter().enumerate() {
-            match rule.matches(direction, item) {
+            match rule.matches(direction, &copy.item) {
                 Match::Yes => return verdict(rule.policy(), Reason::Rule(index)),
                 Match::No => {}
                 // A later rule must not decide in place of this one.
                 Match::Needs(fact) => return Verdict::Hold(Hold::NeedsFact(fact)),
             }
         }
-        if copied_in.is_some() && copied_in == self.window_serial(direction) {
+        if copy.window.is_some() && copy.window == self.window_serial(direction) {
             return Verdict::Allow;
         }
         verdict(config.default_policy(direction), Reason::Default)
     }
 
     /// Acts on a verdict for an item that is not in `held`.
-    #[expect(clippy::too_many_arguments, reason = "the parts of one held item")]
     fn carry_out(
         &mut self,
-        direction: Direction,
-        id: ItemId,
-        item: Item,
-        copied_in: Option<u64>,
-        verdict: Verdict,
         now: Now,
+        direction: Direction,
+        copy: Tracked,
+        verdict: Verdict,
         effects: &mut Vec<Effect>,
     ) {
+        let id = copy.id;
         let hold = match verdict {
             Verdict::Allow => return effects.push(Effect::Allow { id, direction }),
             Verdict::Block(reason) => {
@@ -403,10 +444,6 @@ impl Engine {
             }
             Verdict::Hold(hold) => hold,
         };
-        // `decide` never holds an item without a configuration.
-        let Some(config) = &self.config else {
-            return;
-        };
         effects.push(Effect::Hold {
             id,
             direction,
@@ -414,24 +451,22 @@ impl Engine {
         });
         let deadline = match hold {
             Hold::Ask => {
-                let deadline = now.mono.after(config.ask_timeout);
+                let deadline = now.mono.after(copy.ask_timeout);
                 effects.push(Effect::ShowPrompt {
                     id,
                     direction,
-                    kind: item.kind,
-                    size: item.size,
-                    app: item.app.clone(),
+                    kind: copy.item.kind,
+                    size: copy.item.size,
+                    app: copy.item.app.clone(),
                     deadline,
                 });
                 Some(deadline)
             }
-            Hold::Delay => Some(now.mono.after(config.delay)),
+            Hold::Delay => Some(now.mono.after(copy.delay)),
             Hold::NeedsFact(_) | Hold::Manual => None,
         };
         *self.held.get_mut(direction) = Some(Held {
-            id,
-            item,
-            copied_in,
+            copy,
             hold,
             deadline,
         });
@@ -442,24 +477,21 @@ impl Engine {
     /// can decide it changed. Otherwise a later fact would decide it under rules
     /// that came after the copy.
     fn change_config(&mut self, new: Config, effects: &mut Vec<Effect>) {
-        let old = self.config.replace(new);
         for direction in Direction::ALL {
             let Some(held) = self.held.get(direction) else {
                 continue;
             };
-            let same = match (&old, &self.config) {
-                (Some(old), Some(new)) => old.decides_like(new, direction),
-                _ => false,
-            };
-            if same {
+            let same = |old: &Config| old.decides_like(&new, direction);
+            if self.config.as_ref().is_some_and(same) {
                 continue;
             }
-            let reason = match self.decide(direction, &held.item, held.copied_in) {
+            let reason = match self.decide(&new, direction, &held.copy) {
                 Verdict::Block(reason) => reason,
                 Verdict::Allow | Verdict::Hold(_) => Reason::ConfigChanged,
             };
             self.block(direction, reason, effects);
         }
+        self.config = Some(new);
     }
 
     fn end_windows(&mut self, now: Now, effects: &mut Vec<Effect>) {
@@ -498,7 +530,7 @@ impl Engine {
     fn direction_of(&self, id: ItemId) -> Option<Direction> {
         Direction::ALL
             .into_iter()
-            .find(|&direction| matches!(self.held.get(direction), Some(held) if held.id == id))
+            .find(|&direction| matches!(self.held.get(direction), Some(held) if held.copy.id == id))
     }
 
     fn window_serial(&self, direction: Direction) -> Option<u64> {
@@ -513,9 +545,9 @@ impl Engine {
     fn release_hold(&mut self, direction: Direction, effects: &mut Vec<Effect>) -> Option<ItemId> {
         let held = self.held.get_mut(direction).take()?;
         if held.hold == Hold::Ask {
-            effects.push(Effect::ClosePrompt(held.id));
+            effects.push(Effect::ClosePrompt(held.copy.id));
         }
-        Some(held.id)
+        Some(held.copy.id)
     }
 
     fn allow(&mut self, direction: Direction, effects: &mut Vec<Effect>) {

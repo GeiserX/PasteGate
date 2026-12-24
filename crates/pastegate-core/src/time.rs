@@ -44,13 +44,15 @@ pub struct Now {
 pub struct WindowLength(u64);
 
 impl WindowLength {
-    const MAX_MINUTES: u64 = 24 * 60;
+    const MIN_MS: u64 = 60_000;
+    const MAX_MS: u64 = 24 * 60 * 60_000;
 
     /// `None` when `minutes` is 0 or more than 24 hours.
     pub fn from_minutes(minutes: u64) -> Option<Self> {
-        (1..=Self::MAX_MINUTES)
-            .contains(&minutes)
-            .then(|| Self(minutes * 60_000))
+        let ms = minutes.checked_mul(60_000)?;
+        (Self::MIN_MS..=Self::MAX_MS)
+            .contains(&ms)
+            .then_some(Self(ms))
     }
 }
 
@@ -73,7 +75,7 @@ impl Window {
     /// together, so that PasteGate cannot have written them.
     fn opened_mono(&self) -> Option<Mono> {
         let length = self.ends.0.checked_sub(self.opened.0)?;
-        if length > WindowLength::MAX_MINUTES * 60_000 {
+        if !(WindowLength::MIN_MS..=WindowLength::MAX_MS).contains(&length) {
             return None;
         }
         self.deadline.0.checked_sub(length).map(Mono)

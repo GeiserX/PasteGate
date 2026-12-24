@@ -24,6 +24,7 @@ Each direction has one default policy.
 A **timed window** sets one or both directions to `always` for N minutes. Then the earlier policy returns. A window lasts 1 minute to 24 hours. It survives an app restart, and it ends at its original time. It does not survive a reboot of the Mac.
 
 - A window covers only copies made while it is open. A copy that was already waiting keeps waiting.
+- A window does not cover what is already on the clipboard when PasteGate starts or resumes, because nobody knows when that was copied. The rules and the default decide it.
 - A clock set forward past the end closes the window. A clock set back does not extend it: the window also ends when its real length has passed.
 - A clock that was set back and an app restart together do not extend it either. The stored window holds the time on the steady clock (see below) when it ends, and the identity of the boot. Without the same boot, nothing shows how much time has passed, so PasteGate drops the window.
 - After a restart, PasteGate also drops a stored window when one of the clocks shows a time before the window was opened.
@@ -35,7 +36,7 @@ Each direction holds at most one copy. Every copy gets a new number, and an answ
 - A new copy replaces the one that waits in the same direction. The old one does not cross.
 - A "yes" that comes after the timeout does nothing. A cancel wins when it comes at the same moment as the end of a delay.
 - The hotkey, the menu item and the command release only a copy that waits under `manual`. They do not answer a prompt or shorten a delay.
-- When the configuration changes, a waiting copy keeps waiting only if nothing that can decide it changed. That is the default policy for its direction, the rules for its direction with their order, and the setting for concealed content. Otherwise it does not cross, and the user copies again. This also applies to a copy that waits for a missing fact. A new timeout or delay applies to the next copy.
+- When the configuration changes, a waiting copy keeps waiting only if nothing that can decide it changed. That is the default policy for its direction, the rules for its direction with their order, and the setting for concealed content. Otherwise it does not cross, and the user copies again. This also applies to a copy that waits for a missing fact. A new timeout or delay applies to the next copy. A copy that waits for a fact keeps the times that were set when it was made.
 - Timeouts, delays and the real length of a window use a steady clock. It does not follow changes to the system time, and it keeps counting while the Mac sleeps.
 
 ## Rules
@@ -65,7 +66,7 @@ Content marked as concealed or transient by the source app, such as a password m
 
 A timed window does not override a rule, so a rule that blocks an app keeps blocking it.
 
-A pause drops the copies that wait. They do not come back on resume. PasteGate never starts paused. After a resume it looks at the clipboard again, as if its content was just copied.
+A pause drops the copies that wait. They do not come back on resume. PasteGate never starts paused. After a start and after a resume, PasteGate looks at what is on the clipboard and decides it like a new copy, but no timed window covers it.
 
 ## Configuration
 
@@ -91,7 +92,7 @@ policy = "never"             # required
 - An unknown key is an error. So is a rule without a condition, and a rule whose conditions exclude each other, such as `kind = "image"` with a `pattern`.
 - On the first run PasteGate writes the file with the default preset. If the file disappears later, that counts as an invalid file.
 - A write replaces the whole file in one step and keeps the user's comments. Two writers take turns with a lock file, `config.toml.lock`. If `config.toml` is a symbolic link, the lock is next to the real file.
-- The timed windows are kept in a separate file, `state.toml`. If it is damaged, or if one of its windows is impossible, there are no windows.
+- The timed windows are kept in a separate file, `state.toml`. If it is damaged, or if one of its windows is impossible, there are no windows. After the user closes a window, the app must save this file before it enforces the policies again. If the app stops before the save, a restart in the same boot opens the window again until its original end. If the save fails, the app must say so and try again.
 
 Ready-made presets: *From iPhone only* (default), *To iPhone only*, *Ask both ways*, *Everything*, *Nothing*. A preset sets the two default policies and leaves the rules and the other settings alone.
 
