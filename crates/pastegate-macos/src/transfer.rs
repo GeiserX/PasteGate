@@ -71,6 +71,11 @@ impl Clipboard {
     /// Shares one item with the other devices and closes the outgoing gate
     /// again, whatever happens. This takes [`SHARE_TIME`].
     ///
+    /// `expected` is the change count of the copy that `snapshot` was read from.
+    /// If another copy is there, the gate stays closed and the report says
+    /// [`Error::Changed`]. Without this check, a copy that nobody approved would
+    /// be on the clipboard when the gate opens.
+    ///
     /// macOS changes its offer at most once a second. A share that follows
     /// another change sooner than that can be lost without an error.
     ///
@@ -79,15 +84,19 @@ impl Clipboard {
     pub fn share(
         &self,
         gates: &Gates,
+        expected: isize,
         snapshot: &Snapshot,
         options: ReadOptions,
     ) -> Result<ShareReport> {
-        self.share_while(gates, snapshot, options, || thread::sleep(SHARE_TIME))
+        self.share_while(gates, expected, snapshot, options, || {
+            thread::sleep(SHARE_TIME);
+        })
     }
 
     fn share_while(
         &self,
         gates: &Gates,
+        start: isize,
         snapshot: &Snapshot,
         options: ReadOptions,
         wait: impl FnOnce(),
@@ -95,7 +104,12 @@ impl Clipboard {
         if gates.sharing() == Sharing::Disabled {
             return Err(Error::SharingDisabled);
         }
-        let start = self.count();
+        if self.count() != start {
+            return Ok(ShareReport {
+                written: Err(Error::Changed),
+                exposed: None,
+            });
+        }
         let open = OpenGate::open(gates)?;
         // Only over the clipboard from before the gate opened. A newer copy is
         // the user's, and it is exposed.
@@ -175,13 +189,22 @@ impl Clipboard {
             return Err(Error::Changed);
         }
         let item = self.snapshot(arrival.count, options);
+        let put_back = self.discard(arrival, earlier);
+        Ok(Held { item, put_back })
+    }
+
+    /// Takes an incoming item off the clipboard without reading it, for an item
+    /// that must not cross. `earlier` is as for [`Clipboard::hold`].
+    pub fn discard(&self, arrival: &Change, earlier: Option<&Snapshot>) -> Result<PutBack> {
+        if arrival.origin != Origin::Remote {
+            return Err(Error::NotRemote);
+        }
         let nothing = Snapshot::new(Vec::new());
-        let put_back = match self.write_over(Some(arrival.count), earlier.unwrap_or(&nothing)) {
+        match self.write_over(Some(arrival.count), earlier.unwrap_or(&nothing)) {
             Ok(written) => Ok(PutBack::Earlier(written)),
             Err(Error::Changed) => Ok(PutBack::NewerCopy),
             Err(error) => Err(error),
-        };
-        Ok(Held { item, put_back })
+        }
     }
 
     /// Puts a held item on the clipboard. It replaces what is there. While the
@@ -261,7 +284,7 @@ mod tests {
         gates.set(Direction::Outgoing, Gate::Closed).unwrap();
         let mut during = None;
         let report = clipboard
-            .share_while(&gates, &text("one"), OPTIONS, || {
+            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
                 during = Some(gates.gate(Direction::Outgoing));
             })
             .unwrap();
@@ -272,10 +295,40 @@ mod tests {
     }
 
     #[test]
+    fn share_leaves_the_gate_closed_when_another_copy_is_there() {
+        let (gates, clipboard) = (TestGates::new(), TestClipboard::new());
+        gates.set(Direction::Outgoing, Gate::Closed).unwrap();
+        let approved = clipboard.count();
+        clipboard.other_app().write(&text("private")).unwrap();
+        let report = clipboard
+            .share_while(&gates, approved, &text("one"), OPTIONS, || {
+                panic!("the gate opened over a copy nobody approved")
+            })
+            .unwrap();
+        assert_eq!(report.written, Err(Error::Changed));
+        assert_eq!(report.exposed, None);
+        assert_eq!(content(&clipboard).as_deref(), Some("private"));
+    }
+
+    #[test]
+    fn discard_never_reads_the_item() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.other_app().write(&remote("incoming")).unwrap();
+        let arrival = clipboard.current();
+        clipboard.set_access(Access::Denied);
+        let put_back = clipboard.discard(&arrival, Some(&text("earlier")));
+        clipboard.set_access(Access::Allowed);
+        assert!(matches!(put_back, Ok(PutBack::Earlier(_))));
+        assert_eq!(content(&clipboard).as_deref(), Some("earlier"));
+    }
+
+    #[test]
     fn share_closes_the_gate_after_a_panic() {
         let (gates, clipboard) = (TestGates::new(), TestClipboard::new());
         let result = catch_unwind(AssertUnwindSafe(|| {
-            clipboard.share_while(&gates, &text("one"), OPTIONS, || panic!("on purpose"))
+            clipboard.share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
+                panic!("on purpose")
+            })
         }));
         assert!(result.is_err());
         assert_eq!(gates.gate(Direction::Outgoing), Gate::Closed);
@@ -299,7 +352,7 @@ mod tests {
         gates.switch_sharing_off();
         let before = clipboard.count();
         assert_eq!(
-            clipboard.share(&gates, &text("one"), OPTIONS),
+            clipboard.share(&gates, before, &text("one"), OPTIONS),
             Err(Error::SharingDisabled)
         );
         assert_eq!(clipboard.count(), before);
@@ -311,7 +364,7 @@ mod tests {
         let user = clipboard.other_app();
         let mut user_count = 0;
         let report = clipboard
-            .share_while(&gates, &text("one"), OPTIONS, || {
+            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
                 user_count = user.write(&text("private")).unwrap().count;
             })
             .unwrap();
@@ -332,7 +385,7 @@ mod tests {
         let (gates, clipboard) = (TestGates::new(), TestClipboard::new());
         let phone = clipboard.other_app();
         let report = clipboard
-            .share_while(&gates, &text("one"), OPTIONS, || {
+            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
                 phone.write(&remote("two")).unwrap();
             })
             .unwrap();

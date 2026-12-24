@@ -1,0 +1,1330 @@
+//! Connects the engine, the clipboard and the screen. It knows no threads: it
+//! gets one message at a time and answers at once, so the tests drive it with a
+//! made-up Mac and a made-up clock.
+//!
+//! # The outgoing gate
+//!
+//! It is closed all the time, whatever the policy, and opens only while one
+//! allowed copy is shared. So `always` still keeps a password back, and content
+//! that PasteGate puts back on the clipboard is never offered again.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::Metadata;
+use std::os::unix::fs::MetadataExt;
+use std::time::Duration;
+
+use pastegate_core::{
+    AppId, ConfigError, ConfigFile, Direction, Effect, Engine, Event, Hold, Item, ItemId, Kind,
+    Mono, Now, PerDirection, Policy, Preset, Reason, StateFile, Window, WindowLength,
+};
+use pastegate_macos::{
+    Access, Change, Error, Gate, GateStatus, Marks, Origin, PutBack, Sharing, Snapshot, Withdrawal,
+};
+
+use crate::command::Command;
+use crate::facts::{self, gate_of};
+use crate::jobs::{Job, Outcome};
+use crate::paths::Paths;
+use crate::rules::{self, Edit, RuleText, kind_word};
+use crate::status::{Side, State, Status, Wait, Waiting};
+
+/// The daemon looks at a new copy several times in about 2 seconds. The outgoing
+/// gate opens for good only when the clipboard did not change for this long.
+pub const QUIET: Duration = Duration::from_millis(2500);
+/// The daemon changes its offer at most about once a second, and drops what
+/// comes sooner. A share waits this long after the last change.
+pub const SHARE_AFTER: Duration = Duration::from_millis(1500);
+/// Some apps write a copy in several steps. The types are read again after this
+/// time, before anything is decided about a local copy.
+pub const SETTLE: Duration = Duration::from_millis(150);
+/// How often the gates and the configuration file are checked.
+const CHECK_EVERY: Duration = Duration::from_secs(1);
+/// A possible leak stays in the menu for at least this long.
+const SHOW_LEAK: Duration = Duration::from_secs(60);
+
+/// The clipboard and the gates of this Mac. Every call returns at once.
+pub trait Mac {
+    /// The change count of the clipboard.
+    fn count(&self) -> isize;
+    /// Whether macOS lets this app read copies of other apps.
+    fn access(&self) -> Access;
+    /// Reads the gates.
+    fn gates(&self) -> GateStatus;
+    /// Opens or closes a gate.
+    fn set_gate(&self, direction: Direction, gate: Gate) -> Result<(), Error>;
+    /// Puts back the setting from before PasteGate.
+    fn reset_gate(&self, direction: Direction) -> Result<(), Error>;
+    /// Starts a job. Its outcome comes later as [`Message::Done`]. The
+    /// controller never starts one while another runs.
+    fn start(&self, job: Job);
+}
+
+/// Where the user sees something.
+pub trait Screen {
+    /// Shows the state and the settings.
+    fn show(&mut self, status: Status, settings: Settings);
+    /// Shows a prompt, or new facts in one that is there.
+    fn prompt(&mut self, prompt: Prompt);
+    /// Removes a prompt.
+    fn close_prompt(&mut self, id: ItemId);
+    /// After [`Message::Quit`]: everything is put back, so the process can end.
+    fn finished(&mut self);
+}
+
+/// What the settings window edits.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Settings {
+    /// The last valid configuration.
+    pub valid: Option<ValidSettings>,
+    /// What is wrong with the file now.
+    pub error: Option<String>,
+}
+
+/// The content of a valid configuration file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidSettings {
+    /// Both default policies.
+    pub defaults: PerDirection<Policy>,
+    /// In seconds.
+    pub ask_timeout: u64,
+    /// In seconds.
+    pub delay: u64,
+    /// Whether concealed and transient content may cross.
+    pub allow_concealed: bool,
+    /// From top to bottom.
+    pub rules: Vec<RuleText>,
+}
+
+/// A question for the user. It holds facts, never the content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    /// Goes back with the answer.
+    pub id: ItemId,
+    /// Which way the copy wants to go.
+    pub direction: Direction,
+    /// The kind, when known.
+    pub kind: Option<Kind>,
+    /// The size, when known.
+    pub size: Option<u64>,
+    /// The source app, when known.
+    pub app: Option<AppId>,
+    /// Then the answer is no.
+    pub deadline: Mono,
+}
+
+/// Gets the result of a command: a line for the user.
+pub type Reply = Box<dyn FnOnce(Result<String, String>) + Send>;
+/// Gets the state.
+pub type StatusReply = Box<dyn FnOnce(Status) + Send>;
+/// Gets the content of a waiting copy, if it is known.
+pub type PreviewReply = Box<dyn FnOnce(Option<Snapshot>) + Send>;
+
+/// Everything that can happen.
+pub enum Message {
+    /// The clipboard changed.
+    Changed(Change),
+    /// The job ended.
+    Done(Outcome),
+    /// The user wants something.
+    Command(Command, Reply),
+    /// Somebody wants the state.
+    Status(StatusReply),
+    /// The settings window changes the file.
+    Edit(Edit, Reply),
+    /// The user said yes to a prompt.
+    Allow(ItemId),
+    /// The user said no to a prompt.
+    Block(ItemId),
+    /// The user wants to see a waiting copy.
+    Preview(ItemId, PreviewReply),
+    /// The Mac woke up, or its clock was set.
+    ClockChanged,
+    /// Put everything back, and then call [`Screen::finished`].
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Topic {
+    Config,
+    Gates,
+    Access,
+    Stuck,
+    Leak,
+}
+
+/// Where a waiting incoming copy is. An outgoing one is always on the clipboard.
+#[derive(Debug, Clone)]
+enum Place {
+    Clipboard,
+    /// A job takes it off.
+    Leaving,
+    Memory(Snapshot),
+}
+
+/// A copy the engine holds, or an incoming one that was allowed and is not on
+/// the clipboard yet.
+#[derive(Debug, Clone)]
+struct Held {
+    id: ItemId,
+    change: Change,
+    facts: Item,
+    hold: Option<Hold>,
+    deadline: Option<Mono>,
+    place: Place,
+    released: bool,
+    prompt: Option<Prompt>,
+}
+
+/// An outgoing copy that the engine allowed.
+#[derive(Debug, Clone)]
+struct Share {
+    count: isize,
+    marks: Marks,
+    facts: Item,
+}
+
+/// The last change of the clipboard.
+#[derive(Debug, Clone, Copy)]
+struct Last {
+    count: isize,
+    /// Seen up to one watcher interval after it was made.
+    at: Mono,
+}
+
+/// See the [module](self).
+pub struct Controller<M, S> {
+    mac: M,
+    screen: S,
+    paths: Paths,
+    engine: Engine,
+    rules: Vec<RuleText>,
+    /// To notice that the configuration file changed.
+    file: Option<FileMark>,
+    config_error: Option<ConfigError>,
+    state: State,
+    last: Last,
+    /// The change count that the engine was told about.
+    told: Option<isize>,
+    /// A local copy whose types are read again soon.
+    settling: Option<(Change, Mono)>,
+    held: PerDirection<Option<Held>>,
+    share: Option<Share>,
+    /// What is on the clipboard, to put it back after an incoming copy.
+    earlier: Option<(isize, Snapshot)>,
+    /// macOS puts the earlier clipboard back when a download ends.
+    late_put_back: bool,
+    jobs: VecDeque<Job>,
+    running: Option<Running>,
+    wake: Option<Mono>,
+    check_at: Mono,
+    problems: BTreeMap<Topic, String>,
+    leak_seen: Option<Mono>,
+    notice: Option<String>,
+    resets: Vec<Reply>,
+    shown: Option<(Status, Settings)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Running {
+    Share,
+    Other,
+}
+
+type FileMark = (u64, i64, i64, u64);
+
+impl<M: Mac, S: Screen> Controller<M, S> {
+    /// Starts. The first thing it does is to close the outgoing gate: if the
+    /// last process was killed during a share, it is open.
+    pub fn start(mac: M, screen: S, paths: Paths, first_run: bool, now: Now) -> Self {
+        let closed = mac.set_gate(Direction::Outgoing, Gate::Closed);
+        let path = paths.config();
+        let mut created = Ok(());
+        if first_run {
+            created = ConfigFile::new(&path).create(Preset::default()).map(drop);
+        }
+        let file = mark_of(&path);
+        let loaded = created.and_then(|()| rules::load(&path));
+        let rules = loaded.as_ref().map(|loaded| loaded.rules.clone());
+        let config_error = loaded.as_ref().err().cloned();
+        let windows = StateFile::new(paths.state()).load();
+        let (engine, effects) = Engine::start(loaded.map(|loaded| loaded.config), windows, now);
+        let mut this = Self {
+            mac,
+            screen,
+            paths,
+            engine,
+            rules: rules.unwrap_or_default(),
+            file,
+            config_error,
+            state: State::Running,
+            // Nobody knows when the last copy was made. Now is the safe answer.
+            last: Last {
+                count: isize::MIN,
+                at: now.mono,
+            },
+            told: None,
+            settling: None,
+            held: PerDirection::default(),
+            share: None,
+            earlier: None,
+            late_put_back: false,
+            jobs: VecDeque::new(),
+            running: None,
+            wake: None,
+            check_at: now.mono,
+            problems: BTreeMap::new(),
+            leak_seen: None,
+            notice: None,
+            resets: Vec::new(),
+            shown: None,
+        };
+        this.note_gate(closed);
+        this.perform(now, effects, None);
+        this.after(now);
+        this
+    }
+
+    /// Takes one message, or `None` when only time has passed.
+    pub fn handle(&mut self, now: Now, message: Option<Message>) {
+        match message {
+            None => {}
+            Some(Message::Changed(change)) => self.changed(now, change),
+            Some(Message::Done(outcome)) => {
+                self.running = None;
+                self.done(now, outcome);
+            }
+            Some(Message::Command(Command::Reset, reply)) => {
+                self.suspend(now, State::Pausing);
+                self.resets.push(reply);
+            }
+            Some(Message::Command(command, reply)) => reply(self.command(now, command)),
+            Some(Message::Status(reply)) => reply(self.status(now)),
+            Some(Message::Edit(edit, reply)) => reply(self.edit(now, &edit)),
+            Some(Message::Allow(id)) => self.feed(now, Event::Approve(id)),
+            Some(Message::Block(id)) => self.feed(now, Event::Reject(id)),
+            Some(Message::Preview(id, reply)) => reply(self.preview(id)),
+            Some(Message::ClockChanged) => self.feed(now, Event::Tick),
+            Some(Message::Quit) => self.suspend(now, State::Quitting),
+        }
+        self.after(now);
+    }
+
+    /// When [`Controller::handle`] wants to be called without a message.
+    pub fn next_call(&self) -> Mono {
+        [
+            self.wake,
+            self.settling.as_ref().map(|(_, at)| *at),
+            self.share.as_ref().map(|_| later(self.last.at, SHARE_AFTER)),
+            matches!(self.state, State::Pausing | State::Quitting)
+                .then(|| later(self.last.at, QUIET)),
+            Some(self.check_at),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(self.check_at)
+    }
+
+    /// Everything that depends on the time or on an earlier step.
+    fn after(&mut self, now: Now) {
+        if self.wake.is_some_and(|at| at <= now.mono) {
+            self.wake = None;
+            self.feed(now, Event::Tick);
+        }
+        if now.mono >= self.check_at {
+            self.check_at = later(now.mono, CHECK_EVERY);
+            self.check(now);
+        }
+        if self
+            .settling
+            .as_ref()
+            .is_some_and(|(_, at)| *at <= now.mono)
+            && !self.jobs.iter().any(|job| matches!(job, Job::Look))
+        {
+            self.jobs.push_back(Job::Look);
+            if let Some((_, at)) = &mut self.settling {
+                // Look again if this one gets lost behind a slow job.
+                *at = later(now.mono, CHECK_EVERY);
+            }
+        }
+        self.finish_suspend(now);
+        self.start_job(now);
+        self.publish(now);
+    }
+
+    fn start_job(&mut self, now: Now) {
+        if self.running.is_some() {
+            return;
+        }
+        if let Some(job) = self.jobs.pop_front() {
+            self.running = Some(Running::Other);
+            return self.mac.start(job);
+        }
+        if self
+            .share
+            .as_ref()
+            .is_some_and(|share| share.count != self.last.count)
+        {
+            // Something else is on the clipboard now.
+            self.share = None;
+        }
+        if now.mono >= later(self.last.at, SHARE_AFTER)
+            && let Some(share) = self.share.take()
+        {
+            self.running = Some(Running::Share);
+            self.mac.start(Job::Share {
+                count: share.count,
+                marks: share.marks,
+            });
+        }
+    }
+
+    // ---- What is on the clipboard ----
+
+    fn changed(&mut self, now: Now, change: Change) {
+        if change.count <= self.last.count {
+            return;
+        }
+        let before = self.last.count;
+        self.last = Last {
+            count: change.count,
+            at: now.mono,
+        };
+        self.settling = None;
+        if self.state != State::Running {
+            return;
+        }
+        match change.origin {
+            Origin::Own => {
+                if std::mem::take(&mut self.late_put_back) {
+                    self.was_put_back(now, change.count);
+                }
+            }
+            Origin::Remote => {
+                if self.earlier.as_ref().is_some_and(|(at, _)| *at != before) {
+                    self.earlier = None;
+                }
+                self.arrived(now, change);
+            }
+            Origin::Local => {
+                self.settling = Some((change, later(now.mono, SETTLE)));
+            }
+        }
+    }
+
+    fn looked(&mut self, now: Now, mut change: Change) {
+        if change.count > self.last.count {
+            return self.changed(now, change);
+        }
+        if self.state != State::Running || change.count < self.last.count {
+            return;
+        }
+        if let Some((seen, _)) = self.settling.take() {
+            // The app in front may be another one by now.
+            change.source_app = seen.source_app;
+        }
+        match change.origin {
+            Origin::Own => {}
+            Origin::Remote => {
+                self.earlier = None;
+                self.arrived(now, change);
+            }
+            Origin::Local => self.copied(now, change),
+        }
+    }
+
+    /// A copy from another device is on the clipboard.
+    fn arrived(&mut self, now: Now, change: Change) {
+        if self.told.replace(change.count) == Some(change.count) {
+            return;
+        }
+        // An allowed item from before is older than this one.
+        self.jobs.retain(|job| !matches!(job, Job::Deliver(_)));
+        self.notice = None;
+        let event = Event::Copied {
+            direction: Direction::Incoming,
+            item: facts::of_change(&change),
+        };
+        self.feed_copy(now, event, change);
+    }
+
+    /// An app on this Mac made a copy.
+    fn copied(&mut self, now: Now, change: Change) {
+        if change.types.is_empty() || self.told.replace(change.count) == Some(change.count) {
+            return;
+        }
+        self.notice = None;
+        if self
+            .leak_seen
+            .is_some_and(|at| now.mono >= later(at, SHOW_LEAK))
+        {
+            self.leak_seen = None;
+            self.problems.remove(&Topic::Leak);
+        }
+        self.share = None;
+        // "Unless the user copies something else." A prompt or a command is an
+        // explicit answer, so those keep waiting.
+        if let Some(held) = &self.held.incoming
+            && held.hold == Some(Hold::Delay)
+            && !held.released
+        {
+            self.feed(now, Event::Reject(held.id));
+        }
+        let event = Event::Copied {
+            direction: Direction::Outgoing,
+            item: facts::of_change(&change),
+        };
+        let count = change.count;
+        self.feed_copy(now, event, change);
+        if self.held.outgoing.is_some() || self.needs_earlier() {
+            self.jobs.push_back(Job::Read(count));
+        }
+    }
+
+    /// Whether an incoming copy may have to leave the clipboard. Only then the
+    /// local copies are read, to put them back.
+    fn needs_earlier(&self) -> bool {
+        self.incoming_gate() == Gate::Open
+            && self.engine.config().is_some_and(|config| {
+                config.default_policy(Direction::Incoming) != Policy::Always
+                    || self
+                        .rules
+                        .iter()
+                        .any(|rule| rule.is_for(Direction::Incoming))
+            })
+    }
+
+    fn done(&mut self, now: Now, outcome: Outcome) {
+        match outcome {
+            Outcome::Looked(change) => self.looked(now, change),
+            Outcome::Read(count, content) => self.read(now, count, content),
+            Outcome::TakenOff {
+                count,
+                item,
+                put_back,
+            } => {
+                self.taken_off(now, count, put_back);
+                if let Some(item) = item {
+                    self.kept(now, count, item);
+                }
+            }
+            Outcome::Shared { content, report } => {
+                match report.written {
+                    Ok(written) => {
+                        self.wrote(now, written.count);
+                        if self.needs_earlier() {
+                            self.earlier = Some((written.count, content));
+                        }
+                    }
+                    Err(Error::Changed) => {}
+                    Err(error) => self.notice = Some(format!("The copy was not shared: {error}.")),
+                }
+                if let Some(exposed) = report.exposed {
+                    self.exposed(now, exposed.change, exposed.withdrawn);
+                }
+            }
+            Outcome::MarksChanged(change) => {
+                self.told = None;
+                self.looked(now, change);
+            }
+            // The newer copy is reported on its own.
+            Outcome::NotShared(Error::Changed) => {}
+            Outcome::NotShared(error) => {
+                self.notice = Some(format!("The copy was not shared: {error}."));
+            }
+            Outcome::Promised => {
+                self.notice = Some(
+                    "The copy was not shared: its app delivers the file only on this Mac."
+                        .to_owned(),
+                );
+            }
+            Outcome::Delivered(content, written) => match written {
+                Ok(written) => {
+                    self.wrote(now, written.count);
+                    self.drop_outgoing(now);
+                    if self.held.incoming.as_ref().is_some_and(|h| h.released) {
+                        self.held.incoming = None;
+                    }
+                    self.earlier = self.needs_earlier().then_some((written.count, content));
+                }
+                Err(Error::WriteStillRunning) => {
+                    self.held.incoming.take_if(|held| held.released);
+                    self.notice =
+                        Some("The incoming copy appears when macOS ends a download.".to_owned());
+                }
+                Err(error) => {
+                    self.held.incoming.take_if(|held| held.released);
+                    self.notice = Some(format!("The incoming copy was not delivered: {error}."));
+                }
+            },
+        }
+    }
+
+    /// PasteGate itself changed the clipboard.
+    fn wrote(&mut self, now: Now, count: isize) {
+        self.last = Last {
+            count: self.last.count.max(count),
+            at: now.mono,
+        };
+        self.told = Some(count);
+    }
+
+    fn read(&mut self, now: Now, count: isize, content: Result<Snapshot, Error>) {
+        match content {
+            Ok(content) => {
+                let facts = facts::of_snapshot(&content);
+                if count == self.last.count && self.needs_earlier() {
+                    self.earlier = Some((count, content));
+                }
+                if let Some(held) = &self.held.outgoing
+                    && held.change.count == count
+                {
+                    self.learned(now, Direction::Outgoing, held.id, facts);
+                }
+            }
+            // The newer copy is reported on its own.
+            Err(Error::Changed) => {}
+            Err(error) => self.notice = Some(format!("The copy cannot be read: {error}.")),
+        }
+    }
+
+    /// More is known about a held copy. The prompt shows it too.
+    fn learned(&mut self, now: Now, direction: Direction, id: ItemId, facts: Item) {
+        if let Some(held) = slot(&mut self.held, direction)
+            && held.id == id
+        {
+            held.facts.kind = facts.kind.or(held.facts.kind);
+            held.facts.size = facts.size.or(held.facts.size);
+            if let Some(prompt) = &mut held.prompt {
+                prompt.kind = held.facts.kind;
+                prompt.size = held.facts.size;
+                self.screen.prompt(prompt.clone());
+            }
+        }
+        self.feed(now, Event::Described { id, item: facts });
+    }
+
+    fn taken_off(&mut self, now: Now, count: isize, put_back: Result<PutBack, Error>) {
+        match put_back {
+            Ok(PutBack::Earlier(written)) => {
+                self.wrote(now, written.count);
+                self.was_put_back(now, written.count);
+                self.problems.remove(&Topic::Stuck);
+            }
+            Ok(PutBack::NewerCopy) => {
+                self.problems.remove(&Topic::Stuck);
+            }
+            Err(Error::WriteStillRunning) => {
+                self.late_put_back = true;
+                self.notice = Some(
+                    "An incoming copy can be pasted until macOS ends its download.".to_owned(),
+                );
+            }
+            Err(error) => {
+                // It is still there. The engine decides again at the next look.
+                self.problems.insert(
+                    Topic::Stuck,
+                    format!("An incoming copy could not be removed: {error}."),
+                );
+                if self.last.count == count {
+                    self.earlier = None;
+                }
+            }
+        }
+    }
+
+    /// The clipboard from before an incoming copy is back under a new count. It
+    /// is the same copy, so an answer about it still counts.
+    fn was_put_back(&mut self, now: Now, count: isize) {
+        let Some((at, _)) = &mut self.earlier else {
+            return self.drop_outgoing(now);
+        };
+        let old = std::mem::replace(at, count);
+        if let Some(held) = &mut self.held.outgoing
+            && held.change.count == old
+        {
+            held.change.count = count;
+        }
+        if let Some(share) = &mut self.share
+            && share.count == old
+        {
+            share.count = count;
+        }
+    }
+
+    /// The content of an incoming copy, now in memory.
+    fn kept(&mut self, now: Now, count: isize, item: Result<Snapshot, Error>) {
+        let Some(held) = &mut self.held.incoming else {
+            return;
+        };
+        if held.change.count != count {
+            return;
+        }
+        let id = held.id;
+        match item {
+            Ok(content) => {
+                if held.released {
+                    self.jobs.push_back(Job::Deliver(content));
+                    return;
+                }
+                let facts = facts::of_snapshot(&content);
+                held.place = Place::Memory(content);
+                self.learned(now, Direction::Incoming, id, facts);
+            }
+            Err(error) => {
+                if held.released {
+                    self.held.incoming = None;
+                } else {
+                    self.feed(now, Event::Reject(id));
+                }
+                self.notice = Some(format!("An incoming copy was lost: {error}."));
+            }
+        }
+    }
+
+    /// Somebody made a copy while the outgoing gate was open for another one.
+    fn exposed(&mut self, now: Now, mut change: Change, withdrawn: Result<Withdrawal, Error>) {
+        match withdrawn {
+            Ok(Withdrawal::Rewritten { written, .. }) => change.count = written.count,
+            // The newer one is reported on its own.
+            Ok(Withdrawal::Replaced) => return,
+            Err(error) => {
+                self.leak_seen = Some(now.mono);
+                self.problems.insert(
+                    Topic::Leak,
+                    format!(
+                        "A copy made during a share may have reached your other devices: {error}."
+                    ),
+                );
+            }
+        }
+        self.last = Last {
+            count: self.last.count.max(change.count),
+            at: now.mono,
+        };
+        self.settling = None;
+        self.told = None;
+        if self.state == State::Running {
+            self.copied(now, change);
+        }
+    }
+
+    /// The outgoing copy is no longer on the clipboard, so it cannot be shared.
+    fn drop_outgoing(&mut self, now: Now) {
+        self.share = None;
+        if let Some(held) = &self.held.outgoing {
+            self.feed(now, Event::Reject(held.id));
+        }
+    }
+
+    // ---- What the engine decides ----
+
+    fn feed(&mut self, now: Now, event: Event) {
+        let effects = self.engine.handle(now, event);
+        self.perform(now, effects, None);
+    }
+
+    fn feed_copy(&mut self, now: Now, event: Event, change: Change) {
+        let effects = self.engine.handle(now, event);
+        self.perform(now, effects, Some(change));
+    }
+
+    /// `fresh` is the copy that the effects with a new id are about.
+    fn perform(&mut self, now: Now, effects: Vec<Effect>, mut fresh: Option<Change>) {
+        for effect in effects {
+            match effect {
+                Effect::Allow { id, direction } => {
+                    self.introduce(id, direction, &mut fresh);
+                    self.allow(now, id, direction);
+                }
+                Effect::Block {
+                    id,
+                    direction,
+                    reason,
+                } => {
+                    self.introduce(id, direction, &mut fresh);
+                    self.block(id, direction, reason);
+                }
+                Effect::Hold {
+                    id,
+                    direction,
+                    hold,
+                } => {
+                    self.introduce(id, direction, &mut fresh);
+                    self.hold(now, id, direction, hold);
+                }
+                Effect::ShowPrompt {
+                    id,
+                    direction,
+                    kind,
+                    size,
+                    app,
+                    deadline,
+                } => {
+                    let prompt = Prompt {
+                        id,
+                        direction,
+                        kind,
+                        size,
+                        app,
+                        deadline,
+                    };
+                    if let Some(held) = slot(&mut self.held, direction) {
+                        held.deadline = Some(deadline);
+                        held.prompt = Some(prompt.clone());
+                    }
+                    self.screen.prompt(prompt);
+                }
+                Effect::ClosePrompt(id) => {
+                    for direction in Direction::ALL {
+                        if let Some(held) = slot(&mut self.held, direction)
+                            && held.id == id
+                        {
+                            held.prompt = None;
+                        }
+                    }
+                    self.screen.close_prompt(id);
+                }
+                Effect::WakeAt(at) => self.wake = Some(at),
+                Effect::CancelWake => self.wake = None,
+                Effect::Enforce => {
+                    self.state = State::Running;
+                    self.set_gates();
+                    self.told = None;
+                    self.jobs.push_back(Job::Look);
+                }
+                Effect::Suspend => {
+                    self.share = None;
+                    self.settling = None;
+                    // What must not stay on the clipboard still has to go.
+                    self.jobs.retain(|job| matches!(job, Job::TakeOff { .. }));
+                }
+                Effect::WindowsChanged(windows) => {
+                    if let Err(error) = StateFile::new(self.paths.state()).save(&windows) {
+                        self.notice =
+                            Some(format!("The timed window ends at a restart: {error}."));
+                    }
+                    self.set_gates();
+                }
+                Effect::ShowConfigError(error) => {
+                    self.problems.insert(
+                        Topic::Config,
+                        format!("The configuration file is not valid: {error}"),
+                    );
+                    self.config_error = Some(error);
+                }
+                Effect::ClearConfigError => {
+                    self.problems.remove(&Topic::Config);
+                    self.config_error = None;
+                }
+            }
+        }
+    }
+
+    fn introduce(&mut self, id: ItemId, direction: Direction, fresh: &mut Option<Change>) {
+        let place = slot(&mut self.held, direction);
+        if place.as_ref().is_none_or(|held| held.id != id)
+            && let Some(change) = fresh.take()
+        {
+            *place = Some(Held {
+                id,
+                facts: facts::of_change(&change),
+                change,
+                hold: None,
+                deadline: None,
+                place: Place::Clipboard,
+                released: false,
+                prompt: None,
+            });
+        }
+    }
+
+    fn allow(&mut self, now: Now, id: ItemId, direction: Direction) {
+        let place = slot(&mut self.held, direction);
+        let Some(mut held) = place.take_if(|held| held.id == id) else {
+            return;
+        };
+        log(direction, &held.facts, "allowed");
+        match direction {
+            Direction::Outgoing => {
+                self.share = Some(Share {
+                    count: held.change.count,
+                    marks: held.change.marks,
+                    facts: held.facts,
+                });
+            }
+            Direction::Incoming => match held.place {
+                Place::Clipboard => {
+                    // It stays. What was there before it is gone.
+                    self.earlier = None;
+                    self.drop_outgoing(now);
+                }
+                Place::Leaving => {
+                    held.released = true;
+                    *place = Some(held);
+                }
+                Place::Memory(content) => {
+                    self.jobs.push_back(Job::Deliver(content));
+                    held.place = Place::Leaving;
+                    held.released = true;
+                    *place = Some(held);
+                }
+            },
+        }
+    }
+
+    fn block(&mut self, id: ItemId, direction: Direction, reason: Reason) {
+        let Some(held) = slot(&mut self.held, direction).take_if(|held| held.id == id) else {
+            return;
+        };
+        log(direction, &held.facts, reason_word(reason));
+        let name = facts_text(&held.facts);
+        let way = match direction {
+            Direction::Incoming => "from",
+            Direction::Outgoing => "to",
+        };
+        let never = self
+            .engine
+            .config()
+            .is_some_and(|config| config.default_policy(direction) == Policy::Never);
+        match reason {
+            Reason::TimedOut => {
+                self.notice = Some(format!(
+                    "Nobody answered, so the {name} {way} your other devices did not cross."
+                ));
+            }
+            Reason::ConfigChanged => {
+                self.notice = Some(format!(
+                    "The settings changed, so the waiting {name} did not cross. Copy it again."
+                ));
+            }
+            Reason::Protected if direction == Direction::Incoming || !never => {
+                self.notice = Some(format!(
+                    "The {name} did not cross: its app marked it as secret or temporary."
+                ));
+            }
+            _ => {}
+        }
+        if direction == Direction::Incoming && matches!(held.place, Place::Clipboard) {
+            self.take_off(held.change, false);
+        }
+    }
+
+    fn hold(&mut self, now: Now, id: ItemId, direction: Direction, hold: Hold) {
+        let delay = self.engine.config().map(|config| config.delay());
+        let Some(held) = slot(&mut self.held, direction) else {
+            return;
+        };
+        if held.id != id {
+            return;
+        }
+        held.hold = Some(hold);
+        held.deadline = match hold {
+            Hold::Delay => delay.map(|delay| later(now.mono, delay)),
+            _ => None,
+        };
+        log(direction, &held.facts, "waits");
+        if direction == Direction::Incoming && matches!(held.place, Place::Clipboard) {
+            held.place = Place::Leaving;
+            let change = held.change.clone();
+            self.take_off(change, true);
+        }
+    }
+
+    /// Goes before every other job, because the item can be pasted until then.
+    fn take_off(&mut self, arrival: Change, keep: bool) {
+        self.jobs.push_front(Job::TakeOff {
+            arrival,
+            earlier: self.earlier.as_ref().map(|(_, content)| content.clone()),
+            keep,
+        });
+    }
+
+    // ---- The gates ----
+
+    /// Open when at least one incoming copy could be allowed.
+    fn incoming_gate(&self) -> Gate {
+        let direction = Direction::Incoming;
+        let open = self.engine.config().is_some_and(|config| {
+            config.default_policy(direction) != Policy::Never
+                || self.engine.windows().incoming.is_some()
+                || self
+                    .rules
+                    .iter()
+                    .any(|rule| rule.is_for(direction) && rule.policy != Policy::Never)
+        });
+        if open { Gate::Open } else { Gate::Closed }
+    }
+
+    /// Sets what differs. Somebody else can change the settings at any time.
+    fn set_gates(&mut self) {
+        if self.state != State::Running {
+            return;
+        }
+        let found = self.mac.gates();
+        let mut result = Ok(());
+        if found.outgoing != Gate::Closed && self.running != Some(Running::Share) {
+            result = self.mac.set_gate(Direction::Outgoing, Gate::Closed);
+        }
+        let incoming = self.incoming_gate();
+        if found.incoming != incoming {
+            result = result.and(self.mac.set_gate(Direction::Incoming, incoming));
+        }
+        self.note_gate(result);
+    }
+
+    fn note_gate(&mut self, result: Result<(), Error>) {
+        match result {
+            Ok(()) => {
+                self.problems.remove(&Topic::Gates);
+            }
+            Err(error) => {
+                self.problems.insert(
+                    Topic::Gates,
+                    format!("PasteGate cannot control Universal Clipboard: {error}."),
+                );
+            }
+        }
+    }
+
+    fn check(&mut self, now: Now) {
+        self.set_gates();
+        if mark_of(&self.paths.config()) != self.file {
+            self.reload(now);
+        }
+        // Only a policy that looks at content needs the permission.
+        let reads = self.needs_earlier()
+            || self.engine.config().is_some_and(|config| {
+                config.default_policy(Direction::Outgoing) != Policy::Never
+                    || self.engine.windows().outgoing.is_some()
+                    || self.rules.iter().any(|rule| {
+                        rule.is_for(Direction::Outgoing) && rule.policy != Policy::Never
+                    })
+            });
+        if reads
+            && self.state == State::Running
+            && matches!(self.mac.access(), Access::Denied | Access::Prompts)
+        {
+            self.problems.insert(
+                Topic::Access,
+                "PasteGate may not read the clipboard. Allow it in System Settings, Privacy & Security, Paste from Other Apps."
+                    .to_owned(),
+            );
+        } else {
+            self.problems.remove(&Topic::Access);
+        }
+    }
+
+    // ---- Pause and quit ----
+
+    /// The engine drops what waits. The gates go back later, in
+    /// [`Controller::finish_suspend`].
+    fn suspend(&mut self, now: Now, state: State) {
+        if self.state == State::Quitting || (self.state == State::Paused && state != State::Quitting)
+        {
+            return;
+        }
+        let was_paused = self.state == State::Paused;
+        self.state = state;
+        if !was_paused {
+            self.feed(now, Event::Pause);
+        }
+    }
+
+    /// Puts the settings back when no copy can leak by it: the last one is old
+    /// enough, and nothing is left to do on the clipboard.
+    fn finish_suspend(&mut self, now: Now) {
+        match self.state {
+            State::Running => return,
+            State::Paused => {}
+            State::Pausing | State::Quitting => {
+                if self.running.is_some() || !self.jobs.is_empty() {
+                    return;
+                }
+                let count = self.mac.count();
+                if count > self.last.count {
+                    self.last = Last {
+                        count,
+                        at: now.mono,
+                    };
+                }
+                if now.mono < later(self.last.at, QUIET) {
+                    return;
+                }
+                let result = Direction::ALL
+                    .map(|direction| self.mac.reset_gate(direction))
+                    .into_iter()
+                    .fold(Ok(()), Result::and);
+                if self.mac.count() != count {
+                    // A copy came at the same moment. Close, and wait again.
+                    let closed = self.mac.set_gate(Direction::Outgoing, Gate::Closed);
+                    self.note_gate(closed);
+                    self.last.at = now.mono;
+                    return;
+                }
+                self.note_gate(result);
+                if self.state == State::Quitting {
+                    self.screen.finished();
+                    // Once is enough. The process ends now.
+                }
+                if self.state == State::Pausing {
+                    self.state = State::Paused;
+                }
+            }
+        }
+        let failed = self.problems.get(&Topic::Gates).cloned();
+        for reply in self.resets.drain(..) {
+            reply(match &failed {
+                None => Ok("paused, and the settings of macOS are back".to_owned()),
+                Some(problem) => Err(problem.clone()),
+            });
+        }
+    }
+
+    // ---- What the user wants ----
+
+    fn command(&mut self, now: Now, command: Command) -> Result<String, String> {
+        if self.state == State::Quitting {
+            return Err("PasteGate is quitting".to_owned());
+        }
+        match command {
+            Command::Status | Command::Reset => Ok(String::new()),
+            Command::Set { direction, policy } => {
+                self.edit(now, &Edit::Default(direction, policy))
+            }
+            Command::Preset { number } => {
+                let preset = Preset::ALL.get(number).ok_or("unknown preset")?;
+                self.edit(now, &Edit::Preset(*preset))
+            }
+            Command::Open { direction, minutes } => {
+                let length = WindowLength::from_minutes(minutes)
+                    .ok_or("a timed window lasts 1 minute to 24 hours")?;
+                if self.state != State::Running {
+                    return Err("PasteGate is paused".to_owned());
+                }
+                if self.engine.config().is_none() {
+                    return Err("there is no valid configuration, so nothing can open".to_owned());
+                }
+                for direction in some_or_both(direction) {
+                    self.feed(now, Event::OpenWindow { direction, length });
+                }
+                Ok(format!("open for {minutes} min"))
+            }
+            Command::End { direction } => {
+                for direction in some_or_both(direction) {
+                    self.feed(now, Event::CloseWindow(direction));
+                }
+                Ok("the timed window is over".to_owned())
+            }
+            Command::Share => self.release(now, Direction::Outgoing),
+            Command::Accept => self.release(now, Direction::Incoming),
+            Command::Cancel { direction } => {
+                let mut cancelled = false;
+                for direction in some_or_both(direction) {
+                    if direction == Direction::Outgoing && self.share.take().is_some() {
+                        cancelled = true;
+                    }
+                    let place = slot(&mut self.held, direction);
+                    if place.take_if(|held| held.released).is_some() {
+                        // Allowed, but not on the clipboard yet.
+                        self.jobs.retain(|job| !matches!(job, Job::Deliver(_)));
+                        cancelled = true;
+                    } else if let Some(id) = place.as_ref().map(|held| held.id) {
+                        self.feed(now, Event::Reject(id));
+                        cancelled = true;
+                    }
+                }
+                if cancelled {
+                    Ok("cancelled".to_owned())
+                } else {
+                    Err("no copy waits".to_owned())
+                }
+            }
+            Command::Pause => {
+                self.suspend(now, State::Pausing);
+                Ok("paused".to_owned())
+            }
+            Command::Resume => {
+                for reply in self.resets.drain(..) {
+                    reply(Err("PasteGate was resumed".to_owned()));
+                }
+                self.feed(now, Event::Resume);
+                Ok("running".to_owned())
+            }
+        }
+    }
+
+    fn release(&mut self, now: Now, direction: Direction) -> Result<String, String> {
+        let manual = slot(&mut self.held, direction)
+            .as_ref()
+            .is_some_and(|held| held.hold == Some(Hold::Manual) && !held.released);
+        if !manual {
+            return Err("no copy waits for this command".to_owned());
+        }
+        self.feed(now, Event::Share(direction));
+        Ok(match direction {
+            Direction::Incoming => "the copy goes to the clipboard".to_owned(),
+            Direction::Outgoing => "the copy goes to your other devices".to_owned(),
+        })
+    }
+
+    fn edit(&mut self, now: Now, edit: &Edit) -> Result<String, String> {
+        rules::edit(&self.paths.config(), edit)?;
+        self.reload(now);
+        Ok("saved".to_owned())
+    }
+
+    fn reload(&mut self, now: Now) {
+        let path = self.paths.config();
+        self.file = mark_of(&path);
+        let loaded = rules::load(&path);
+        if let Ok(loaded) = &loaded {
+            self.rules.clone_from(&loaded.rules);
+            // It was allowed by the old settings.
+            self.share = None;
+        }
+        self.feed(
+            now,
+            Event::ConfigLoaded(loaded.map(|loaded| loaded.config)),
+        );
+        self.set_gates();
+    }
+
+    /// The content of a waiting copy, for a user who asks to see it.
+    fn preview(&self, id: ItemId) -> Option<Snapshot> {
+        if let Some(held) = &self.held.incoming
+            && held.id == id
+            && let Place::Memory(content) = &held.place
+        {
+            return Some(content.clone());
+        }
+        let held = self.held.outgoing.as_ref().filter(|held| held.id == id)?;
+        let (count, content) = self.earlier.as_ref()?;
+        (*count == held.change.count).then(|| content.clone())
+    }
+
+    // ---- What the user sees ----
+
+    fn publish(&mut self, now: Now) {
+        let new = (self.status(now), self.settings());
+        if self.shown.as_ref() != Some(&new) {
+            self.shown = Some(new.clone());
+            self.screen.show(new.0, new.1);
+        }
+    }
+
+    /// The state now.
+    pub fn status(&self, now: Now) -> Status {
+        let side = |direction, window: Option<Window>| Side {
+            policy: self
+                .engine
+                .config()
+                .map(|config| config.default_policy(direction).as_str().to_owned()),
+            window_ends_ms: window.map(|window| window.ends.0),
+            waiting: self.waiting(direction, now),
+        };
+        let windows = self.engine.windows();
+        Status {
+            state: self.state,
+            universal_clipboard: self.mac.gates().sharing == Sharing::Enabled,
+            incoming: side(Direction::Incoming, windows.incoming),
+            outgoing: side(Direction::Outgoing, windows.outgoing),
+            problems: self.problems.values().cloned().collect(),
+            notice: self.notice.clone(),
+        }
+    }
+
+    fn waiting(&self, direction: Direction, now: Now) -> Option<Waiting> {
+        let show = |wait, facts: &Item, deadline: Option<Mono>| Waiting {
+            wait,
+            kind: facts.kind.map_or("item", kind_word).to_owned(),
+            bytes: facts.size,
+            seconds_left: deadline.map(|at| at.0.saturating_sub(now.mono.0).div_ceil(1000)),
+        };
+        if direction == Direction::Outgoing
+            && let Some(share) = &self.share
+        {
+            return Some(show(Wait::Transfer, &share.facts, None));
+        }
+        let held = self.held.get(direction).as_ref()?;
+        let wait = match held.hold {
+            _ if held.released => Wait::Transfer,
+            Some(Hold::Ask) => Wait::Answer,
+            Some(Hold::Delay) => Wait::Delay,
+            Some(Hold::Manual) => Wait::Command,
+            _ if matches!(held.place, Place::Leaving) => Wait::Download,
+            _ => Wait::Fact,
+        };
+        Some(show(wait, &held.facts, held.deadline))
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            valid: self.engine.config().map(|config| ValidSettings {
+                defaults: PerDirection {
+                    incoming: config.default_policy(Direction::Incoming),
+                    outgoing: config.default_policy(Direction::Outgoing),
+                },
+                ask_timeout: config.ask_timeout().as_secs(),
+                delay: config.delay().as_secs(),
+                allow_concealed: config.allow_concealed(),
+                rules: self.rules.clone(),
+            }),
+            error: self.config_error.as_ref().map(ToString::to_string),
+        }
+    }
+}
+
+fn slot<T>(both: &mut PerDirection<T>, direction: Direction) -> &mut T {
+    match direction {
+        Direction::Incoming => &mut both.incoming,
+        Direction::Outgoing => &mut both.outgoing,
+    }
+}
+
+fn some_or_both(direction: Option<Direction>) -> impl Iterator<Item = Direction> {
+    Direction::ALL
+        .into_iter()
+        .filter(move |one| direction.is_none_or(|wanted| wanted == *one))
+}
+
+fn later(time: Mono, by: Duration) -> Mono {
+    let by = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+    Mono(time.0.saturating_add(by))
+}
+
+fn mark_of(path: &std::path::Path) -> Option<FileMark> {
+    let data: Metadata = std::fs::metadata(path).ok()?;
+    Some((data.ino(), data.mtime(), data.mtime_nsec(), data.len()))
+}
+
+/// `text, 12 bytes`.
+fn facts_text(facts: &Item) -> String {
+    let kind = facts.kind.map_or("copy", kind_word);
+    match facts.size {
+        None => kind.to_owned(),
+        Some(size) => format!("{kind} ({})", crate::status::size_text(size)),
+    }
+}
+
+fn reason_word(reason: Reason) -> &'static str {
+    match reason {
+        Reason::Protected => "blocked, protected",
+        Reason::NoConfig => "blocked, no configuration",
+        Reason::Rule(_) => "blocked by a rule",
+        Reason::Default => "blocked by the policy",
+        Reason::TimedOut => "blocked, no answer",
+        Reason::Rejected => "cancelled",
+        Reason::Replaced => "replaced",
+        Reason::ConfigChanged => "blocked, new settings",
+        Reason::Paused => "dropped, paused",
+    }
+}
+
+/// The kind, the size and the decision. Nothing else may be logged.
+fn log(direction: Direction, facts: &Item, decision: &str) {
+    eprintln!("{:?} {}: {decision}", gate_of(direction), facts_text(facts));
+}
+
+#[cfg(test)]
+mod tests;

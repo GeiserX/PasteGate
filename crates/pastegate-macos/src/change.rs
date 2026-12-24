@@ -44,8 +44,9 @@ pub struct Marks {
 pub struct AppId(String);
 
 impl AppId {
-    pub(crate) fn new(bundle_id: String) -> Self {
-        Self(bundle_id)
+    /// Wraps a bundle id.
+    pub fn new(bundle_id: impl Into<String>) -> Self {
+        Self(bundle_id.into())
     }
 
     /// The bundle id.

@@ -106,7 +106,12 @@ mod mac {
                 ["share", text] => {
                     let shared = transient(text);
                     let start = Instant::now();
-                    let report = self.clipboard.share(&self.gates, &shared, options)?;
+                    let report = self.clipboard.share(
+                        &self.gates,
+                        self.clipboard.count(),
+                        &shared,
+                        options,
+                    )?;
                     format!("{report:?} in {:?}", start.elapsed())
                 }
                 ["interrupt", shared, private] => {
@@ -115,9 +120,10 @@ mod mac {
                         thread::sleep(Duration::from_millis(150));
                         Clipboard::general().write(&private)
                     });
-                    let report = self
-                        .clipboard
-                        .share(&self.gates, &transient(shared), options)?;
+                    let count = self.clipboard.count();
+                    let report =
+                        self.clipboard
+                            .share(&self.gates, count, &transient(shared), options)?;
                     user.join().map_err(|_| "the other app failed")??;
                     format!("{report:?}")
                 }
