@@ -39,6 +39,8 @@ struct World {
     download: u64,
     busy: Option<(Job, u64)>,
     late_write: Option<(u64, Snapshot)>,
+    /// Too many earlier writes wait, so no new one starts.
+    writes_full: bool,
     /// What the daemon saw while the outgoing gate was open.
     seen: BTreeSet<String>,
     /// What the phone really got. The daemon loses offers that come too soon.
@@ -86,6 +88,7 @@ impl World {
             download: 50,
             busy: None,
             late_write: None,
+            writes_full: false,
             seen: BTreeSet::new(),
             on_phone: BTreeSet::new(),
             downloads: 0,
@@ -159,6 +162,9 @@ impl World {
             Job::Share { count, marks }
                 if self.count == *count && self.content.marks() == *marks =>
             {
+                // The real share would wait for the rest, and nobody could
+                // cancel it meanwhile.
+                assert!(self.ms - self.changed_at >= LOOKS_FOR, "started too early");
                 self.gates.outgoing = Gate::Open;
                 let content = self.content.clone();
                 self.put(Origin::Own, content);
@@ -204,6 +210,13 @@ impl World {
                     };
                 }
                 let item = keep.then(|| Ok(self.content.clone()));
+                if self.writes_full {
+                    return Outcome::TakenOff {
+                        count,
+                        item,
+                        put_back: Err(Error::WriteNotStarted),
+                    };
+                }
                 let count_now = self.put(Origin::Own, earlier);
                 Outcome::TakenOff {
                     count,
@@ -240,6 +253,9 @@ impl World {
                         exposed,
                     },
                 }
+            }
+            Job::Deliver(item) if self.writes_full => {
+                Outcome::Delivered(item, Err(Error::WriteNotStarted))
             }
             Job::Deliver(item) => {
                 let count = self.put(Origin::Own, item.clone());
@@ -761,7 +777,7 @@ fn a_copy_made_during_a_share_is_decided_on_its_own() {
 #[test]
 fn a_share_never_opens_the_gate_over_a_newer_copy() {
     // The new copy comes at every moment around the start of the share.
-    for delay in (1_300..1_800).step_by(30) {
+    for delay in (1_800..2_300).step_by(30) {
         let mut test = Test::with(
             "incoming = \"always\"\noutgoing = \"always\"\n[[rules]]\ndirection = \"outgoing\"\npattern = \"private\"\npolicy = \"never\"\n",
         );
@@ -961,6 +977,38 @@ fn a_download_that_hangs_ends_with_the_earlier_clipboard() {
     test.command(Command::Share).unwrap();
     test.run(5_000);
     assert!(test.crossed(Direction::Outgoing, "mine"));
+}
+
+#[test]
+fn a_write_that_never_started_is_a_failure_and_not_a_wait() {
+    // The item that must go is still there, and the menu says so.
+    let mut test = Test::new("ask", "never");
+    test.world.borrow_mut().writes_full = true;
+    test.phone_copies("incoming");
+    test.run(1_000);
+    let status = test.status();
+    assert!(
+        status
+            .problems
+            .iter()
+            .any(|problem| problem.contains("could not be removed")
+                && problem.contains("nothing was written")),
+        "{status:?}"
+    );
+    assert_eq!(status.notice, None, "nothing is promised for later");
+
+    // The item that was allowed does not come, and nothing waits for it.
+    let mut test = Test::new("ask", "never");
+    test.phone_copies("incoming");
+    test.run(1_000);
+    test.world.borrow_mut().writes_full = true;
+    let id = test.last_prompt().id;
+    test.send(Message::Allow(id));
+    test.run(1_000);
+    assert_eq!(test.wait_of(Direction::Incoming), None);
+    let notice = test.status().notice.expect("says why");
+    assert!(notice.contains("was not delivered"), "{notice}");
+    assert!(notice.contains("nothing was written"), "{notice}");
 }
 
 #[test]

@@ -32,6 +32,9 @@ pub enum Error {
     /// macOS has not taken the write yet, because it still downloads the item
     /// that is on the clipboard. The write goes on and ends later.
     WriteStillRunning,
+    /// The write never started, because too many earlier ones still wait for
+    /// macOS. The clipboard stays as it is, so call again later.
+    WriteNotStarted,
     /// The clipboard changed, so the item is no longer the one asked for.
     Changed,
     /// The change did not come from another device.
@@ -57,6 +60,9 @@ impl fmt::Display for Error {
             Self::TimedOut(after) => write!(f, "no content after {after:?}"),
             Self::TooManyReads => f.write_str("too many earlier reads are still waiting"),
             Self::WriteStillRunning => f.write_str("macOS has not finished the write yet"),
+            Self::WriteNotStarted => {
+                f.write_str("the write did not start, too many earlier ones are waiting")
+            }
             Self::Changed => f.write_str("the clipboard changed in the meantime"),
             Self::NotRemote => f.write_str("the item did not come from another device"),
             Self::Unreadable => f.write_str("macOS returned no clipboard items"),

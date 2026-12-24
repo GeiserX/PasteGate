@@ -32,7 +32,7 @@ mod transfer;
 mod watch;
 
 pub use change::{AppId, Change, Kind, Marks, Origin};
-pub use clipboard::{Access, Clipboard, ReadOptions, Written};
+pub use clipboard::{Access, Clipboard, QUIET_TIME, ReadOptions, Written};
 pub use error::Error;
 pub use gates::{Direction, Gate, GateStatus, Gates, ResetOutcome, Sharing};
 pub use snapshot::{Item, Loss, Snapshot};

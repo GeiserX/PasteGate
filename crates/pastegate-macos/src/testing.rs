@@ -131,6 +131,17 @@ impl TestClipboard {
         self.0.write_delay_for_test = delay;
     }
 
+    /// Every write waits between clearing the clipboard and filling it.
+    pub fn pause_inside_writes(&mut self, pause: Duration) {
+        self.0.write_gap_for_test = pause;
+    }
+
+    /// Shares wait this long after the last copy. Without this call they do not
+    /// wait.
+    pub fn quiet_time(&mut self, quiet: Duration) {
+        self.0.quiet_for_test = quiet;
+    }
+
     /// Another app copies text that takes `delay` to arrive.
     pub fn offer_slowly(&self, more_types: &[&str], delay: Duration) {
         let item = NSPasteboardItem::new();

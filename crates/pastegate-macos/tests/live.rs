@@ -9,7 +9,8 @@
 //! ```
 //!
 //! Nobody may use either Mac. An idle Mac offers nothing, so run
-//! `caffeinate -u -t 300` on both. All four tests together share 11 copies. They
+//! `caffeinate -u -t 300` on both. All tests together share 13 copies, so run
+//! them one by one. They
 //! also reach the other devices of the account, so they are harmless and marked
 //! transient. Both clipboards and gates go back to how they were.
 #![cfg(target_os = "macos")]
@@ -166,4 +167,32 @@ fn a_copy_made_during_a_share_is_taken_back() {
     a.ask("gate out open");
     a.ask("text pg-open-3");
     b.check("has pg-open-3 8", "yes Remote");
+}
+
+#[test]
+#[ignore = "needs a second Mac and nobody at either one"]
+fn a_copy_made_just_before_a_share_does_not_cross() {
+    let (mut a, mut b) = two_macs();
+    // The control: opening the gate right after a copy lets it out.
+    a.ask("gate out closed");
+    thread::sleep(BETWEEN_ADVERTS);
+    b.send("has pg-early 8");
+    a.send("text pg-early");
+    a.send("gate out open");
+    a.answer("text pg-early");
+    a.answer("gate out open");
+    let leaked = b.answer("has pg-early 8");
+
+    a.ask("gate out closed");
+    thread::sleep(BETWEEN_ADVERTS);
+    b.send("has pg-private 7");
+    a.send("text pg-private");
+    a.send("share pg-shared-4");
+    a.answer("text pg-private");
+    let shared = a.answer("share pg-shared-4");
+    let crossed = b.answer("has pg-private 7");
+    b.check("has pg-shared-4 5", "yes Remote");
+    assert!(shared.contains("exposed: None"), "something slipped");
+    assert!(crossed.contains("no"), "the private copy crossed");
+    assert!(leaked.contains("yes Remote"), "the control did not cross");
 }

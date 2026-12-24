@@ -114,16 +114,25 @@ Another language is allowed only for something Rust cannot do.
 - PasteGate keeps no clipboard history. An item held for a decision lives in memory only.
 - Logs never contain clipboard contents, only the kind, the size and the decision. The source app is left out too.
 
-## Enforcement
+## How macOS enforces it
 
-Universal Clipboard has one switch for both directions and no public interface for each one. Apple's daemon `useractivityd` reads two settings that work as a gate for one direction each. The value 0 closes the gate:
+Apple's clipboard daemon, `useractivityd`, reads two settings in the domain `com.apple.coreservices.useractivityd`. They are undocumented. The daemon reads them live, so no restart is needed.
 
-| Direction | Setting in `com.apple.coreservices.useractivityd` |
-| --- | --- |
-| Incoming | `UASharedPboardRemoteAvailableTimeout` |
-| Outgoing | `UASharedPboardLocalAdvertisementTime` |
+| Direction | Key | Closed | Open |
+| --- | --- | --- | --- |
+| Outgoing | `UASharedPboardLocalAdvertisementTime` | `0` | key deleted |
+| Incoming | `UASharedPboardRemoteAvailableTimeout` | `0` | key deleted |
 
-Apple does not document them, so a macOS update can change them. PasteGate remembers the values that it found, and puts them back when it pauses or quits.
+Measured between two Macs on macOS 26.6.1 and 26.7.4: each key closes its own direction and leaves the other one working.
+
+- **Share one item:** open the outgoing gate, write the content again, wait 0.3 s, close the gate. Another copy made in that time is shared too.
+- **Withdraw a shared item:** with the outgoing gate closed, write the content again as a normal copy. A copy marked `currentHostOnly` does not withdraw it.
+- **Do not relabel instead of closing the gate.** A normal copy that is marked `currentHostOnly` 0.5 s later can still be pasted on the other device.
+- **Hold an incoming item (default):** read the types, download the content into memory, put the earlier clipboard back, then ask. Until that finishes, the item can be pasted: about 60 ms for text and 1.3 s for 1 MB.
+- **Keep incoming blocked (strict mode, not built yet):** the gate stays closed, so nothing can be pasted before approval. PasteGate cannot say what arrived, and approval must come while the other device still offers the item, 120 s by default on a Mac.
+- **Read the types of every arrival.** If nothing reads them, macOS ignores later arrivals.
+
+### What PasteGate does
 
 **Outgoing.** The gate is closed all the time while PasteGate runs, also under `always`. For each allowed copy, PasteGate opens the gate, writes the same content again and closes the gate after 0.3 seconds. So a password stays back even under `always`, and an earlier clipboard that comes back is never offered.
 
@@ -131,7 +140,7 @@ Apple does not document them, so a macOS update can change them. PasteGate remem
 
 **Waiting times.** These follow from the measurements below:
 
-- After a copy, an allowed share waits 1.5 seconds.
+- An allowed share starts 2 seconds after the last change of the clipboard. Until then, the user can cancel it, and a newer copy replaces it.
 - A pause, a reset or a quit puts the settings back 2.5 seconds after the last change of the clipboard. Until then the outgoing gate stays closed. If a copy arrives at that moment, the gate closes again and the wait starts again.
 - At every start, the outgoing gate closes before anything else. This repairs a gate that a killed process left open.
 - PasteGate checks both gates every second and closes one that another program opened.
@@ -140,7 +149,7 @@ Apple does not document them, so a macOS update can change them. PasteGate remem
 
 AppKit keeps one clipboard object for the whole process, and two threads that use it together crash the process. All access takes turns behind one lock. The change count does not need the lock, so the app notices a new copy even during a slow download.
 
-## Measured limits
+### Measured limits
 
 Measured between two Macs with macOS 26:
 
@@ -148,7 +157,7 @@ Measured between two Macs with macOS 26:
 - `useractivityd` changes its offer at most once a second. A share that follows another change sooner than that can be lost without an error. macOS does not confirm that a share arrived.
 - While macOS downloads a remote item, it accepts no write to the clipboard. This can take 30 seconds. The menu keeps working and shows the wait.
 
-What PasteGate cannot prevent:
+### What PasteGate cannot prevent
 
 - An incoming copy can be pasted for a moment, until PasteGate has taken it off the clipboard. For a held copy this lasts until its download ends.
 - A copy made in the 0.3 seconds in which the gate is open for another one can cross. PasteGate takes it back, and shows a warning.
@@ -160,7 +169,13 @@ What PasteGate cannot prevent:
 - A file promise, which an app delivers only on this Mac, is not shared.
 - Other data that an app delivers only later can be lost when a copy is written again.
 
-Not measured: whether a copy made on the other device while the incoming gate was closed arrives when the gate opens.
+### Other limits
+
+- Apple can remove or change these keys in any update. PasteGate checks itself after a macOS update and says so when a gate cannot be confirmed.
+- PasteGate puts both keys back as it found them when it pauses or quits, which returns Universal Clipboard to normal. A key that was not there is deleted. A `reset` command does the same after a crash.
+- PasteGate changes the settings of another process, so it is not sandboxed and is not planned for the App Store.
+- Not tested yet: an iPhone as the other device, and macOS 27.
+- Not measured: whether a copy made on the other device while the incoming gate was closed arrives when the gate opens.
 
 ## The command
 

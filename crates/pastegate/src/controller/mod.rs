@@ -18,7 +18,8 @@ use pastegate_core::{
     Kind, Mono, Now, PerDirection, Policy, Preset, Reason, StateFile, Window, WindowLength,
 };
 use pastegate_macos::{
-    Access, Change, Error, Gate, GateStatus, Marks, Origin, PutBack, Sharing, Snapshot, Withdrawal,
+    Access, Change, Error, Gate, GateStatus, Marks, Origin, PutBack, QUIET_TIME, Sharing, Snapshot,
+    Withdrawal,
 };
 
 use crate::command::Command;
@@ -31,9 +32,10 @@ use crate::status::{Side, State, Status, Wait, Waiting};
 /// The daemon looks at a new copy several times in about 2 seconds. The outgoing
 /// gate opens for good only when the clipboard did not change for this long.
 pub const QUIET: Duration = Duration::from_millis(2500);
-/// The daemon changes its offer at most about once a second, and drops what
-/// comes sooner. A share waits this long after the last change.
-pub const SHARE_AFTER: Duration = Duration::from_millis(1500);
+/// A share waits this long after the last change. `Clipboard::share` would wait
+/// for the rest of this time itself, but a job that runs cannot be cancelled. It
+/// is also longer than the second in which the daemon drops a new offer.
+pub const SHARE_AFTER: Duration = QUIET_TIME;
 /// Some apps write a copy in several steps. The types are read again after this
 /// time, before anything is decided about a local copy.
 pub const SETTLE: Duration = Duration::from_millis(150);
@@ -536,7 +538,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                         }
                     }
                     Err(Error::Changed) => {}
-                    Err(error) => self.notice = Some(format!("The copy was not shared: {error}.")),
+                    Err(error) => {
+                        self.notice = Some(format!("The copy was not shared: {}.", why(&error)));
+                    }
                 }
                 if let Some(exposed) = report.exposed {
                     self.exposed(now, exposed.change, exposed.withdrawn);
@@ -573,7 +577,10 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 }
                 Err(error) => {
                     self.held.incoming.take_if(|held| held.released);
-                    self.notice = Some(format!("The incoming copy was not delivered: {error}."));
+                    self.notice = Some(format!(
+                        "The incoming copy was not delivered: {}.",
+                        why(&error)
+                    ));
                 }
             },
         }
@@ -645,7 +652,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 // It is still there. The engine decides again at the next look.
                 self.problems.insert(
                     Topic::Stuck,
-                    format!("An incoming copy could not be removed: {error}."),
+                    format!("An incoming copy could not be removed: {}.", why(&error)),
                 );
                 if self.last.count == count {
                     self.earlier = None;
@@ -714,7 +721,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 self.problems.insert(
                     Topic::Leak,
                     format!(
-                        "A copy made during a share may have reached your other devices: {error}."
+                        "A copy made during a share may have reached your other devices: {}.",
+                        why(&error)
                     ),
                 );
             }
@@ -1325,6 +1333,17 @@ fn some_or_both(direction: Option<Direction>) -> impl Iterator<Item = Direction>
     Direction::ALL
         .into_iter()
         .filter(move |one| direction.is_none_or(|wanted| wanted == *one))
+}
+
+/// Why a write failed for good.
+fn why(error: &Error) -> String {
+    match error {
+        // Unlike `WriteStillRunning`, nothing follows later.
+        Error::WriteNotStarted => {
+            "macOS is still busy with earlier copies, so nothing was written".to_owned()
+        }
+        other => other.to_string(),
+    }
 }
 
 fn later(time: Mono, by: Duration) -> Mono {
