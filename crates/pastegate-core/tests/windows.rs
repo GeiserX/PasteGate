@@ -28,6 +28,12 @@ fn crosses(engine: &mut Engine, now: Now, direction: Direction) -> bool {
         .any(|effect| matches!(effect, Effect::Allow { .. }))
 }
 
+fn any_allowed(effects: &[Effect]) -> bool {
+    effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Allow { .. }))
+}
+
 /// Ten minutes, opened at time zero.
 fn opened(direction: Direction) -> Rig {
     let mut rig = Rig::new(CLOSED);
@@ -265,6 +271,16 @@ fn an_impossible_window_drops_the_other_one_too() {
             deadline: Mono(10 * MINUTE - 1),
             ..window
         },
+        // Shorter than any window: no length at all, and just too short.
+        Window {
+            ends: window.opened,
+            ..window
+        },
+        Window {
+            ends: Wall(BASE + MINUTE - 1),
+            deadline: Mono(MINUTE - 1),
+            ..window
+        },
     ] {
         let stored = PerDirection {
             incoming: Some(bad),
@@ -385,4 +401,35 @@ fn window_lengths_have_limits() {
     assert!(WindowLength::from_minutes(1_440).is_some());
     assert_eq!(WindowLength::from_minutes(1_441), None);
     assert_eq!(WindowLength::from_minutes(u64::MAX), None);
+}
+
+/// Nobody knows when the content that is there at the start was copied.
+#[test]
+fn a_window_does_not_cover_what_was_on_the_clipboard_at_the_start() {
+    for direction in Direction::ALL {
+        let mut rig = restart(opened(direction).engine.windows(), at(MINUTE));
+        let item = text("from before the window");
+        let effects = rig.send(MINUTE, Event::Found { direction, item });
+        assert!(matches!(
+            effects[..],
+            [Effect::Block {
+                reason: Reason::Default,
+                ..
+            }]
+        ));
+        assert!(crosses(&mut rig.engine, at(MINUTE + 1), direction));
+
+        // The same after a pause.
+        rig.send(MINUTE + 2, Event::Pause);
+        rig.send(MINUTE + 3, Event::Resume);
+        let item = text("copied during the pause");
+        let effects = rig.send(MINUTE + 4, Event::Found { direction, item });
+        assert!(!any_allowed(&effects));
+    }
+
+    // The default and the rules decide it, as for any other copy.
+    let mut rig = Rig::new("incoming = \"always\"\noutgoing = \"never\"\n");
+    let direction = Direction::Incoming;
+    let item = text("a");
+    assert!(any_allowed(&rig.send(0, Event::Found { direction, item })));
 }
