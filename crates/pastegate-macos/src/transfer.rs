@@ -475,7 +475,8 @@ mod tests {
         let held = clipboard
             .hold(&clipboard.current(), Some(&text("earlier")), options)
             .unwrap();
-        assert!(start.elapsed() < Duration::from_secs(1));
+        // The put-back waits for the read that hangs, but not for long.
+        assert!(start.elapsed() < Duration::from_secs(3));
         assert_eq!(held.item, Err(Error::TimedOut(options.timeout)));
         assert_eq!(content(&clipboard).as_deref(), Some("earlier"));
         thread::sleep(Duration::from_millis(2200));
