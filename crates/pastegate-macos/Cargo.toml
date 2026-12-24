@@ -1,0 +1,47 @@
+[package]
+name = "pastegate-macos"
+description = "Puts a gate on each direction of Universal Clipboard and handles the macOS clipboard for PasteGate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Apple's frameworks, through typed bindings. The default features compile all of
+# AppKit, so only the classes in use are switched on. On other systems the crate
+# is empty, and the workspace still builds there.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSRunningApplication",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFDictionary",
+    "CFNumber",
+    "CFPreferences",
+    "CFPropertyList",
+    "CFString",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSDate",
+    "NSEnumerator",
+    "NSObject",
+    "NSRunLoop",
+    "NSString",
+] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
