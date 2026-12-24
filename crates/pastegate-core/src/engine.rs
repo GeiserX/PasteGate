@@ -2,7 +2,7 @@ use crate::{
     config::{Config, ConfigError, Policy},
     item::{AppId, Direction, Fact, Item, ItemId, Kind, Marking, PerDirection},
     rules::Match,
-    time::{Mono, Now, RunningWindow, Window, WindowLength},
+    time::{BootId, Mono, Now, RunningWindow, Window, WindowLength, next_serial},
 };
 
 /// Something that happened.
@@ -146,7 +146,7 @@ pub enum Reason {
     Rejected,
     /// A newer copy in the same direction replaced it.
     Replaced,
-    /// The configuration changed, and another policy applies now.
+    /// The configuration changed in a way that can change the decision.
     ConfigChanged,
     /// PasteGate was paused.
     Paused,
@@ -163,9 +163,9 @@ enum Verdict {
 struct Held {
     id: ItemId,
     item: Item,
-    /// The window that was open when the item was copied. A window that opens
+    /// The serial of the window that was open when the item was copied. A window that opens
     /// later does not cover it.
-    copied_in: Option<Window>,
+    copied_in: Option<u64>,
     hold: Hold,
     deadline: Option<Mono>,
 }
@@ -176,9 +176,9 @@ pub struct Engine {
     config: Option<Config>,
     config_rejected: bool,
     paused: bool,
+    boot: BootId,
     windows: PerDirection<Option<RunningWindow>>,
     held: PerDirection<Option<Held>>,
-    last_id: u64,
     last_mono: Mono,
     wake: Option<Mono>,
 }
@@ -186,33 +186,39 @@ pub struct Engine {
 impl Engine {
     /// Starts, never paused, with the configuration that was read and the
     /// windows that were stored. Until there is a valid configuration, nothing
-    /// crosses.
+    /// crosses. A stored window goes on only in the same `boot`, because only
+    /// there `now.mono` shows how much of its time has passed. One impossible
+    /// window drops both.
     pub fn start(
         config: Result<Config, ConfigError>,
         stored: PerDirection<Option<Window>>,
         now: Now,
+        boot: BootId,
     ) -> (Self, Vec<Effect>) {
         let mut effects = vec![Effect::Enforce];
         let config_rejected = config.is_err();
         let config = config
             .map_err(|error| effects.push(Effect::ShowConfigError(error)))
             .ok();
-        let windows =
-            stored.map(|window| window.and_then(|window| RunningWindow::restore(window, now)));
+        let windows = if stored.is_possible() {
+            stored.map(|window| window.and_then(|it| RunningWindow::restore(it, now, boot)))
+        } else {
+            PerDirection::default()
+        };
         let mut engine = Self {
             config,
             config_rejected,
             paused: false,
+            boot,
             windows,
             held: PerDirection::default(),
-            last_id: 0,
             last_mono: now.mono,
             wake: None,
         };
         if engine.windows() != stored {
             effects.push(Effect::WindowsChanged(engine.windows()));
         }
-        engine.plan_wake(&mut effects);
+        engine.plan_wake(now, &mut effects);
         (engine, effects)
     }
 
@@ -251,7 +257,7 @@ impl Engine {
         }
         self.apply_event(now, event, &mut effects);
         self.release_delayed(now, &mut effects);
-        self.plan_wake(&mut effects);
+        self.plan_wake(now, &mut effects);
         effects
     }
 
@@ -262,9 +268,8 @@ impl Engine {
                 if self.paused {
                     return;
                 }
-                self.last_id += 1;
-                let id = ItemId(self.last_id);
-                let copied_in = self.windows().get(direction).to_owned();
+                let id = ItemId(next_serial());
+                let copied_in = self.window_serial(direction);
                 let verdict = self.decide(direction, &item, copied_in);
                 self.carry_out(direction, id, item, copied_in, verdict, now, effects);
             }
@@ -325,7 +330,8 @@ impl Engine {
                 }
             }
             Event::OpenWindow { direction, length } => {
-                *self.windows.get_mut(direction) = Some(RunningWindow::open(now, length));
+                *self.windows.get_mut(direction) =
+                    Some(RunningWindow::open(now, self.boot, length));
                 effects.push(Effect::WindowsChanged(self.windows()));
             }
             Event::CloseWindow(direction) => {
@@ -334,11 +340,10 @@ impl Engine {
                 }
             }
             Event::ConfigLoaded(Ok(config)) => {
-                self.config = Some(config);
                 if std::mem::take(&mut self.config_rejected) {
                     effects.push(Effect::ClearConfigError);
                 }
-                self.recheck_held(effects);
+                self.change_config(config, effects);
             }
             Event::ConfigLoaded(Err(error)) => {
                 self.config_rejected = true;
@@ -348,7 +353,7 @@ impl Engine {
     }
 
     /// The order of decision. The caller handles the pause.
-    fn decide(&self, direction: Direction, item: &Item, copied_in: Option<Window>) -> Verdict {
+    fn decide(&self, direction: Direction, item: &Item, copied_in: Option<u64>) -> Verdict {
         let Some(config) = &self.config else {
             return Verdict::Block(Reason::NoConfig);
         };
@@ -363,13 +368,13 @@ impl Engine {
         }
         for (index, rule) in config.rules.iter().enumerate() {
             match rule.matches(direction, item) {
-                Match::Yes => return verdict(rule.policy, Reason::Rule(index)),
+                Match::Yes => return verdict(rule.policy(), Reason::Rule(index)),
                 Match::No => {}
                 // A later rule must not decide in place of this one.
                 Match::Needs(fact) => return Verdict::Hold(Hold::NeedsFact(fact)),
             }
         }
-        if copied_in.is_some() && copied_in == *self.windows().get(direction) {
+        if copied_in.is_some() && copied_in == self.window_serial(direction) {
             return Verdict::Allow;
         }
         verdict(config.default_policy(direction), Reason::Default)
@@ -382,7 +387,7 @@ impl Engine {
         direction: Direction,
         id: ItemId,
         item: Item,
-        copied_in: Option<Window>,
+        copied_in: Option<u64>,
         verdict: Verdict,
         now: Now,
         effects: &mut Vec<Effect>,
@@ -432,31 +437,28 @@ impl Engine {
         });
     }
 
-    /// Under a new configuration, a held item keeps waiting only when it would
-    /// wait for the same thing. It is never released by the change itself.
-    fn recheck_held(&mut self, effects: &mut Vec<Effect>) {
+    /// Puts a new configuration in use. An item that waits, for a fact or for the
+    /// user, was held under the old one. It keeps waiting only when nothing that
+    /// can decide it changed. Otherwise a later fact would decide it under rules
+    /// that came after the copy.
+    fn change_config(&mut self, new: Config, effects: &mut Vec<Effect>) {
+        let old = self.config.replace(new);
         for direction in Direction::ALL {
             let Some(held) = self.held.get(direction) else {
                 continue;
             };
-            let (id, old) = (held.id, held.hold);
-            match self.decide(direction, &held.item, held.copied_in) {
-                Verdict::Hold(new) if new == old => {}
-                Verdict::Hold(new @ Hold::NeedsFact(_)) if matches!(old, Hold::NeedsFact(_)) => {
-                    if let Some(held) = self.held.get_mut(direction) {
-                        held.hold = new;
-                    }
-                    effects.push(Effect::Hold {
-                        id,
-                        direction,
-                        hold: new,
-                    });
-                }
-                Verdict::Block(reason) => self.block(direction, reason, effects),
-                Verdict::Allow | Verdict::Hold(_) => {
-                    self.block(direction, Reason::ConfigChanged, effects);
-                }
+            let same = match (&old, &self.config) {
+                (Some(old), Some(new)) => old.decides_like(new, direction),
+                _ => false,
+            };
+            if same {
+                continue;
             }
+            let reason = match self.decide(direction, &held.item, held.copied_in) {
+                Verdict::Block(reason) => reason,
+                Verdict::Allow | Verdict::Hold(_) => Reason::ConfigChanged,
+            };
+            self.block(direction, reason, effects);
         }
     }
 
@@ -499,6 +501,10 @@ impl Engine {
             .find(|&direction| matches!(self.held.get(direction), Some(held) if held.id == id))
     }
 
+    fn window_serial(&self, direction: Direction) -> Option<u64> {
+        self.windows.get(direction).map(|window| window.serial)
+    }
+
     fn hold_in(&self, direction: Direction) -> Option<Hold> {
         self.held.get(direction).as_ref().map(|held| held.hold)
     }
@@ -528,7 +534,7 @@ impl Engine {
         }
     }
 
-    fn plan_wake(&mut self, effects: &mut Vec<Effect>) {
+    fn plan_wake(&mut self, now: Now, effects: &mut Vec<Effect>) {
         let next = Direction::ALL
             .into_iter()
             .flat_map(|direction| {
@@ -537,7 +543,9 @@ impl Engine {
                         .get(direction)
                         .as_ref()
                         .and_then(|held| held.deadline),
-                    self.windows.get(direction).map(|window| window.deadline),
+                    self.windows
+                        .get(direction)
+                        .map(|window| window.wake_at(now)),
                 ]
             })
             .flatten()

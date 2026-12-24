@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// A rule as written in the file.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawRule {
     direction: Option<Direction>,
@@ -22,13 +22,8 @@ pub(crate) struct RawRule {
 /// A rule that passed validation. All conditions must hold for it to match.
 #[derive(Debug, Clone)]
 pub(crate) struct Rule {
-    direction: Option<Direction>,
-    kind: Option<Kind>,
-    app: Option<String>,
-    min_bytes: Option<u64>,
-    max_bytes: Option<u64>,
+    raw: RawRule,
     pattern: Option<Regex>,
-    pub(crate) policy: Policy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,46 +63,61 @@ impl RawRule {
         }
         let pattern = self
             .pattern
-            .map(|pattern| Regex::new(&pattern))
+            .as_deref()
+            .map(Regex::new)
             .transpose()
             .map_err(|error| format!("`pattern` is not valid: {error}"))?;
-        Ok(Rule {
-            direction: self.direction,
-            kind: self.kind,
-            app: self.app,
-            min_bytes: self.min_bytes,
-            max_bytes: self.max_bytes,
-            pattern,
-            policy: self.policy,
-        })
+        Ok(Rule { raw: self, pattern })
     }
 }
 
 impl Rule {
+    pub(crate) fn policy(&self) -> Policy {
+        self.raw.policy
+    }
+
+    /// Whether the rule can ever match a copy in this direction.
+    pub(crate) fn concerns(&self, direction: Direction) -> bool {
+        self.raw.direction.is_none_or(|wanted| wanted == direction)
+    }
+
+    /// Whether both rules do the same to a copy in a direction that both concern.
+    pub(crate) fn decides_like(&self, other: &Self) -> bool {
+        let conditions = |rule: &Self| RawRule {
+            direction: None,
+            ..rule.raw.clone()
+        };
+        conditions(self) == conditions(other)
+    }
+
     /// One condition that is known to fail settles it, whatever is missing.
     pub(crate) fn matches(&self, direction: Direction, item: &Item) -> Match {
-        if self.direction.is_some_and(|wanted| wanted != direction) {
+        if !self.concerns(direction) {
             return Match::No;
         }
         let conditions = [
-            self.kind
+            self.raw
+                .kind
                 .map(|wanted| known(item.kind, Fact::Kind, |kind| kind == wanted)),
-            (self.min_bytes.is_some() || self.max_bytes.is_some()).then(|| {
+            (self.raw.min_bytes.is_some() || self.raw.max_bytes.is_some()).then(|| {
                 known(item.size, Fact::Size, |size| {
-                    self.min_bytes.is_none_or(|min| size >= min)
-                        && self.max_bytes.is_none_or(|max| size <= max)
+                    self.raw.min_bytes.is_none_or(|min| size >= min)
+                        && self.raw.max_bytes.is_none_or(|max| size <= max)
                 })
             }),
             self.pattern
                 .as_ref()
                 .map(|pattern| match (item.kind, &item.text) {
                     (Some(kind), _) if !has_text(kind) => Match::No,
-                    (_, text) => known(text.as_ref(), Fact::Text, |text| {
-                        pattern.is_match(text.as_str())
-                    }),
+                    (_, None) => Match::Needs(Fact::Text),
+                    (_, Some(text)) if !pattern.is_match(text.as_str()) => Match::No,
+                    // An image can come with a text too, so the text alone does
+                    // not show that this is a text.
+                    (None, _) => Match::Needs(Fact::Kind),
+                    (Some(_), _) => Match::Yes,
                 }),
             // Bundle ids do not depend on case.
-            self.app.as_ref().map(|wanted| {
+            self.raw.app.as_ref().map(|wanted| {
                 known(item.app.as_ref(), Fact::App, |app| {
                     app.as_str().eq_ignore_ascii_case(wanted)
                 })

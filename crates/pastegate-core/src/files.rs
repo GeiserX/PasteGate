@@ -11,7 +11,7 @@ use toml_edit::{DocumentMut, Table, value};
 use crate::{
     config::{Config, ConfigDoc, ConfigError, Preset},
     item::{Direction, PerDirection},
-    time::{Wall, Window},
+    time::{BootId, Mono, Wall, Window},
 };
 
 /// The configuration file. Every write is atomic: a reader sees the old file or
@@ -29,7 +29,7 @@ impl ConfigFile {
 
     /// Reads and validates the file.
     pub fn load(&self) -> Result<Config, ConfigError> {
-        self.read()?.parse()
+        fs::read_to_string(&self.path).map_err(io_error)?.parse()
     }
 
     /// Writes a first file, and its folder. Fails when a file is already there.
@@ -48,19 +48,18 @@ impl ConfigFile {
     /// first: when it is not valid, the file stays as it was. A lock file makes
     /// the settings window and the command take turns.
     pub fn edit(&self, change: impl FnOnce(&mut ConfigDoc)) -> Result<Config, ConfigError> {
-        let lock = File::create(self.path.with_extension("lock")).map_err(io_error)?;
+        // Every writer must find the same lock, whichever link it came through.
+        let path = fs::canonicalize(&self.path).map_err(io_error)?;
+        let lock = open_lock(&path).map_err(io_error)?;
         lock.lock().map_err(io_error)?;
 
-        let mut doc = ConfigDoc::parse(&self.read()?)?;
+        let text = fs::read_to_string(&path).map_err(io_error)?;
+        let mut doc = ConfigDoc::parse(&text)?;
         change(&mut doc);
         let text = doc.to_string();
         let config = text.parse()?;
-        replace(&self.path, &text).map_err(io_error)?;
+        replace(&path, &text).map_err(io_error)?;
         Ok(config)
-    }
-
-    fn read(&self) -> Result<String, ConfigError> {
-        fs::read_to_string(&self.path).map_err(io_error)
     }
 }
 
@@ -83,6 +82,19 @@ struct RawState {
 struct RawWindow {
     opened_ms: u64,
     ends_ms: u64,
+    deadline_ms: u64,
+    boot: String,
+}
+
+impl RawWindow {
+    fn check(self) -> Result<Window, std::num::ParseIntError> {
+        Ok(Window {
+            opened: Wall(self.opened_ms),
+            ends: Wall(self.ends_ms),
+            deadline: Mono(self.deadline_ms),
+            boot: BootId(u128::from_str_radix(&self.boot, 16)?),
+        })
+    }
 }
 
 impl StateFile {
@@ -97,18 +109,13 @@ impl StateFile {
         fs::read_to_string(&self.path)
             .ok()
             .and_then(|text| toml_edit::de::from_str::<RawState>(&text).ok())
-            .map(|raw| {
-                PerDirection {
-                    incoming: raw.incoming,
-                    outgoing: raw.outgoing,
-                }
-                .map(|window| {
-                    window.as_ref().map(|window| Window {
-                        opened: Wall(window.opened_ms),
-                        ends: Wall(window.ends_ms),
-                    })
+            .and_then(|raw| {
+                Some(PerDirection {
+                    incoming: raw.incoming.map(RawWindow::check).transpose().ok()?,
+                    outgoing: raw.outgoing.map(RawWindow::check).transpose().ok()?,
                 })
             })
+            .filter(PerDirection::is_possible)
             .unwrap_or_default()
     }
 
@@ -121,8 +128,10 @@ impl StateFile {
         ] {
             if let Some(window) = windows.get(direction) {
                 let mut table = Table::new();
-                table["opened_ms"] = value(toml_integer(window.opened)?);
-                table["ends_ms"] = value(toml_integer(window.ends)?);
+                table["opened_ms"] = value(toml_integer(window.opened.0)?);
+                table["ends_ms"] = value(toml_integer(window.ends.0)?);
+                table["deadline_ms"] = value(toml_integer(window.deadline.0)?);
+                table["boot"] = value(format!("{:032x}", window.boot.0));
                 doc.insert(key, table.into());
             }
         }
@@ -131,8 +140,8 @@ impl StateFile {
     }
 }
 
-fn toml_integer(time: Wall) -> io::Result<i64> {
-    i64::try_from(time.0).map_err(io::Error::other)
+fn toml_integer(ms: u64) -> io::Result<i64> {
+    i64::try_from(ms).map_err(io::Error::other)
 }
 
 fn io_error(error: io::Error) -> ConfigError {
@@ -141,6 +150,18 @@ fn io_error(error: io::Error) -> ConfigError {
     } else {
         ConfigError::Io(error.to_string())
     }
+}
+
+/// Adds `.lock` to the whole name, so the lock is never the file itself. The
+/// file is not emptied, because someone else may use that name.
+fn open_lock(path: &Path) -> io::Result<File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)
 }
 
 fn folder(path: &Path) -> &Path {
