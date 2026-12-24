@@ -28,6 +28,12 @@ fn crosses(engine: &mut Engine, now: Now, direction: Direction) -> bool {
         .any(|effect| matches!(effect, Effect::Allow { .. }))
 }
 
+fn any_allowed(effects: &[Effect]) -> bool {
+    effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Allow { .. }))
+}
+
 /// Ten minutes, opened at time zero.
 fn opened(direction: Direction) -> Rig {
     let mut rig = Rig::new(CLOSED);
@@ -146,23 +152,150 @@ fn a_window_does_not_cover_an_item_copied_before_it() {
 #[test]
 fn a_window_survives_a_restart_and_keeps_its_end() {
     let stored = opened(Direction::Incoming).engine.windows();
-    // Another process, so the steady clock starts anywhere.
-    let mut rig = restart(stored, now(4 * MINUTE as i64, 77));
+    let mut rig = restart(stored, at(4 * MINUTE));
     assert_eq!(rig.engine.windows(), stored);
     assert_eq!(
         rig.start,
-        [Effect::Enforce, Effect::WakeAt(Mono(77 + 6 * MINUTE))]
+        [Effect::Enforce, Effect::WakeAt(Mono(10 * MINUTE))]
     );
     assert!(crosses(
         &mut rig.engine,
-        now(10 * MINUTE as i64 - 1, 76 + 6 * MINUTE),
+        at(10 * MINUTE - 1),
         Direction::Incoming
     ));
     assert!(!crosses(
         &mut rig.engine,
-        now(10 * MINUTE as i64, 77 + 6 * MINUTE),
+        at(10 * MINUTE),
         Direction::Incoming
     ));
+}
+
+/// Nine of the ten minutes have really passed, but the clock shows one.
+#[test]
+fn a_clock_set_back_before_a_restart_does_not_extend_a_window() {
+    let direction = Direction::Outgoing;
+    let stored = opened(direction).engine.windows();
+    let mut rig = restart(stored, now(MINUTE as i64, 9 * MINUTE));
+    assert!(crosses(
+        &mut rig.engine,
+        now(2 * MINUTE as i64 - 1, 10 * MINUTE - 1),
+        direction
+    ));
+    assert!(!crosses(
+        &mut rig.engine,
+        now(2 * MINUTE as i64, 10 * MINUTE),
+        direction
+    ));
+
+    let mut rig = restart(stored, now(MINUTE as i64, 10 * MINUTE));
+    assert!(!crosses(
+        &mut rig.engine,
+        now(MINUTE as i64, 10 * MINUTE),
+        direction
+    ));
+}
+
+/// After a boot the steady clock says nothing about the time that passed.
+#[test]
+fn a_window_does_not_survive_a_boot() {
+    let direction = Direction::Outgoing;
+    let stored = opened(direction).engine.windows();
+    let (mut engine, start) = Engine::start(CLOSED.parse(), stored, at(MINUTE), BootId(BOOT.0 + 1));
+    assert!(start.contains(&Effect::WindowsChanged(PerDirection::default())));
+    assert!(!crosses(&mut engine, at(MINUTE), direction));
+
+    // The same boot, but the steady clock is before the start of the window.
+    let mut rig = Rig::new(CLOSED);
+    rig.open(MINUTE, direction, 10);
+    let stored = rig.engine.windows();
+    let mut rig = restart(stored, now(2 * MINUTE as i64, MINUTE - 1));
+    assert!(!crosses(
+        &mut rig.engine,
+        now(2 * MINUTE as i64, MINUTE),
+        direction
+    ));
+}
+
+/// The clock goes back, so the second window gets the times of the first one.
+#[test]
+fn a_second_window_with_the_same_times_is_another_window() {
+    let direction = Direction::Outgoing;
+    let mut rig = Rig::new(
+        "incoming = \"never\"\noutgoing = \"never\"\n[[rules]]\nmin_bytes = 10\npolicy = \"never\"\n",
+    );
+    rig.open(0, direction, 10);
+    let unsized_item = Item {
+        size: None,
+        ..text("a")
+    };
+    let (id, _) = rig.copy(0, direction, unsized_item);
+    rig.send(0, Event::CloseWindow(direction));
+    rig.open(0, direction, 10);
+    let item = text("a");
+    let effects = rig.send(0, Event::Described { id, item });
+    assert_eq!(blocked(&effects, id), Some(Reason::Default));
+}
+
+#[test]
+fn the_wake_up_follows_the_clock_that_ends_a_window_first() {
+    let mut rig = Rig::new(CLOSED);
+    rig.open(0, Direction::Outgoing, 1);
+    assert_eq!(
+        rig.engine.handle(now(59_000, 1_000), Event::Tick),
+        [Effect::WakeAt(Mono(2_000))]
+    );
+    // The clock goes back: the real length counts again.
+    assert_eq!(
+        rig.engine.handle(now(-59_000, 1_500), Event::Tick),
+        [Effect::WakeAt(Mono(60_000))]
+    );
+}
+
+/// One impossible window means that the stored state cannot be trusted.
+#[test]
+fn an_impossible_window_drops_the_other_one_too() {
+    let mut rig = opened(Direction::Outgoing);
+    rig.open(0, Direction::Incoming, 10);
+    let good = rig.engine.windows();
+    let window = good.incoming.unwrap();
+    for bad in [
+        Window {
+            ends: Wall(BASE - 1),
+            ..window
+        },
+        Window {
+            ends: Wall(BASE + 25 * 60 * MINUTE),
+            ..window
+        },
+        Window {
+            deadline: Mono(10 * MINUTE - 1),
+            ..window
+        },
+        // Shorter than any window: no length at all, and just too short.
+        Window {
+            ends: window.opened,
+            ..window
+        },
+        Window {
+            ends: Wall(BASE + MINUTE - 1),
+            deadline: Mono(MINUTE - 1),
+            ..window
+        },
+    ] {
+        let stored = PerDirection {
+            incoming: Some(bad),
+            ..good
+        };
+        let mut rig = restart(stored, at(1));
+        assert_eq!(rig.engine.windows(), PerDirection::default());
+        assert!(!crosses(&mut rig.engine, at(1), Direction::Outgoing));
+    }
+
+    // A window that is only over says nothing about the other one.
+    let mut rig = opened(Direction::Outgoing);
+    rig.open(0, Direction::Incoming, 1);
+    let mut rig = restart(rig.engine.windows(), at(MINUTE));
+    assert!(crosses(&mut rig.engine, at(MINUTE), Direction::Outgoing));
 }
 
 #[test]
@@ -173,6 +306,8 @@ fn a_restart_drops_a_window_that_is_over_or_makes_no_sense() {
         incoming: Some(Window {
             opened: Wall(opened),
             ends: Wall(ends),
+            deadline: Mono(ends.saturating_sub(opened)),
+            boot: BOOT,
         }),
         outgoing: None,
     };
@@ -265,4 +400,36 @@ fn window_lengths_have_limits() {
     assert_eq!(WindowLength::from_minutes(0), None);
     assert!(WindowLength::from_minutes(1_440).is_some());
     assert_eq!(WindowLength::from_minutes(1_441), None);
+    assert_eq!(WindowLength::from_minutes(u64::MAX), None);
+}
+
+/// Nobody knows when the content that is there at the start was copied.
+#[test]
+fn a_window_does_not_cover_what_was_on_the_clipboard_at_the_start() {
+    for direction in Direction::ALL {
+        let mut rig = restart(opened(direction).engine.windows(), at(MINUTE));
+        let item = text("from before the window");
+        let effects = rig.send(MINUTE, Event::Found { direction, item });
+        assert!(matches!(
+            effects[..],
+            [Effect::Block {
+                reason: Reason::Default,
+                ..
+            }]
+        ));
+        assert!(crosses(&mut rig.engine, at(MINUTE + 1), direction));
+
+        // The same after a pause.
+        rig.send(MINUTE + 2, Event::Pause);
+        rig.send(MINUTE + 3, Event::Resume);
+        let item = text("copied during the pause");
+        let effects = rig.send(MINUTE + 4, Event::Found { direction, item });
+        assert!(!any_allowed(&effects));
+    }
+
+    // The default and the rules decide it, as for any other copy.
+    let mut rig = Rig::new("incoming = \"always\"\noutgoing = \"never\"\n");
+    let direction = Direction::Incoming;
+    let item = text("a");
+    assert!(any_allowed(&rig.send(0, Event::Found { direction, item })));
 }

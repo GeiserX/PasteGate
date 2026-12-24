@@ -294,12 +294,14 @@ fn ask_without_an_answer_means_no() {
                 reason: Reason::TimedOut,
             },
         ];
-        let mut late = rig.engine.clone();
         assert_eq!(rig.send(30_000, Event::Tick), end);
 
         // The tick may come late, so a late "yes" itself must find the timeout.
-        let effects = late.handle(at(30_000), Event::Approve(id));
-        assert_eq!(effects[..2], end);
+        let mut rig = Rig::new(&both("ask"));
+        let (id, _) = rig.copy(0, direction, text("a"));
+        let effects = rig.send(30_000, Event::Approve(id));
+        assert_eq!(effects[0], Effect::ClosePrompt(id));
+        assert_eq!(blocked(&effects, id), Some(Reason::TimedOut));
         assert_eq!(effects[2..], [Effect::CancelWake]);
     }
 }
@@ -775,4 +777,238 @@ fn debug_output_hides_the_content() {
     );
     assert!(shown.contains("ShowPrompt"));
     assert!(!shown.contains(SECRET));
+}
+
+/// A waiting copy may not be decided by a configuration that came after it,
+/// also when the missing fact arrives later.
+#[test]
+fn a_changed_configuration_drops_a_copy_that_waits_for_a_fact() {
+    let base = "outgoing = \"never\"\n";
+    let never = "[[rules]]\nkind = \"text\"\npolicy = \"never\"\n";
+    let always = "[[rules]]\nkind = \"text\"\npolicy = \"always\"\n";
+    let image = "[[rules]]\nkind = \"image\"\npolicy = \"never\"\n";
+    let outgoing = "[[rules]]\ndirection = \"outgoing\"\npolicy = \"always\"\n";
+    let file = |incoming: &str, rest: &str| format!("incoming = \"{incoming}\"\n{base}{rest}");
+    let unmarked = Item {
+        marking: Marking::Unmarked,
+        ..Item::default()
+    };
+    let nothing = Item::default();
+
+    // name, what is known, before, after, does it keep waiting
+    let table = [
+        (
+            "rule policy",
+            &unmarked,
+            file("never", never),
+            file("never", always),
+            false,
+        ),
+        (
+            "rule condition",
+            &unmarked,
+            file("never", image),
+            file("never", always),
+            false,
+        ),
+        (
+            "default",
+            &unmarked,
+            file("never", image),
+            file("always", image),
+            false,
+        ),
+        (
+            "default, mark unknown",
+            &nothing,
+            file("never", ""),
+            file("always", ""),
+            false,
+        ),
+        (
+            "rule, mark unknown",
+            &nothing,
+            file("never", ""),
+            file("never", always),
+            false,
+        ),
+        (
+            "protection off",
+            &nothing,
+            file("always", ""),
+            file("always", "allow_concealed = true\n"),
+            false,
+        ),
+        (
+            "insertion",
+            &unmarked,
+            file("never", never),
+            file("never", &format!("{always}{never}")),
+            false,
+        ),
+        (
+            "removal",
+            &unmarked,
+            file("always", &format!("{image}{never}")),
+            file("always", image),
+            false,
+        ),
+        (
+            "reorder",
+            &unmarked,
+            file("never", &format!("{never}{always}")),
+            file("never", &format!("{always}{never}")),
+            false,
+        ),
+        (
+            "nothing",
+            &unmarked,
+            file("always", image),
+            file("always", image),
+            true,
+        ),
+        (
+            "other direction",
+            &unmarked,
+            file("always", image),
+            file("always", &format!("{outgoing}{image}")),
+            true,
+        ),
+        (
+            "a rule for both directions now",
+            &unmarked,
+            file(
+                "always",
+                &image.replace("]]", "]]\ndirection = \"incoming\""),
+            ),
+            file("always", image),
+            true,
+        ),
+        (
+            "a time",
+            &unmarked,
+            file("always", image),
+            file("always", &format!("delay_seconds = 9\n{image}")),
+            true,
+        ),
+    ];
+    for (name, item, before, after, stays) in table {
+        let mut rig = Rig::new(&before);
+        let (id, effects) = rig.copy(0, Direction::Incoming, item.clone());
+        assert!(
+            matches!(held(&effects, id), Some(Hold::NeedsFact(_))),
+            "{name}"
+        );
+        let effects = rig.send(1, Event::ConfigLoaded(after.parse()));
+        let expected = if stays {
+            Outcome::Nothing
+        } else {
+            Outcome::Block(Reason::ConfigChanged)
+        };
+        assert_eq!(outcome(&effects, id), expected, "{name}");
+        let effects = rig.send(
+            2,
+            Event::Described {
+                id,
+                item: text("a"),
+            },
+        );
+        assert_eq!(allowed(&effects, id), stays, "{name}");
+    }
+}
+
+/// The same for a copy that waits for the user: a new rule may not decide it
+/// when a later fact changes what is known.
+#[test]
+fn a_new_rule_does_not_release_a_copy_that_waits_for_the_user() {
+    for policy in ["ask", "manual"] {
+        let mut rig = Rig::new(&both(policy));
+        let (id, _) = rig.copy(0, Direction::Incoming, text("a"));
+        let after = format!(
+            "{}[[rules]]\nkind = \"link\"\npolicy = \"always\"\n",
+            both(policy)
+        );
+        rig.send(1, Event::ConfigLoaded(after.parse()));
+        let item = Item {
+            kind: Some(Kind::Link),
+            ..text("a")
+        };
+        let effects = rig.send(2, Event::Described { id, item });
+        assert!(!allowed(&effects, id), "{policy}");
+    }
+}
+
+#[test]
+fn a_pattern_needs_a_known_kind() {
+    let toml = format!(
+        "{}[[rules]]\npattern = '1234'\npolicy = \"always\"\n",
+        both("never")
+    );
+    let unknown = |content| Item {
+        kind: None,
+        ..text(content)
+    };
+    let direction = Direction::Incoming;
+
+    let mut rig = Rig::new(&toml);
+    let (id, effects) = rig.copy(0, direction, unknown("1234"));
+    assert_eq!(
+        outcome(&effects, id),
+        Outcome::Hold(Hold::NeedsFact(Fact::Kind))
+    );
+    let item = Item {
+        kind: Some(Kind::Image),
+        ..Item::default()
+    };
+    let effects = rig.send(1, Event::Described { id, item });
+    assert_eq!(outcome(&effects, id), Outcome::Block(Reason::Default));
+
+    // Text that does not fit settles the rule, whatever the kind is.
+    let (id, effects) = rig.copy(2, direction, unknown("12"));
+    assert_eq!(outcome(&effects, id), Outcome::Block(Reason::Default));
+}
+
+#[test]
+fn ids_are_unique_in_the_process() {
+    let mut first = Rig::new(&both("manual"));
+    let mut second = Rig::new(&both("manual"));
+    let mut seen = std::collections::HashSet::new();
+    for rig in [&mut first, &mut second] {
+        assert!(seen.insert(rig.copy(0, Direction::Incoming, text("a")).0));
+    }
+}
+
+/// The times of the configuration that was in use when the copy was made count,
+/// also when the missing fact arrives after a change.
+#[test]
+fn a_copy_that_waits_for_a_fact_keeps_its_times() {
+    for (policy, key) in [("delay", "delay_seconds"), ("ask", "ask_timeout_seconds")] {
+        for (old, new) in [(10, 1), (1, 10)] {
+            let file = |seconds: u64| format!("{}{key} = {seconds}\n", both(policy));
+            let mut rig = Rig::new(&file(old));
+            let (id, _) = rig.copy(0, Direction::Incoming, Item::default());
+            let effects = rig.send(1, Event::ConfigLoaded(file(new).parse()));
+            assert_eq!(effects, []);
+            let effects = rig.send(
+                500,
+                Event::Described {
+                    id,
+                    item: text("a"),
+                },
+            );
+            let due = Mono(500 + old * 1_000);
+            assert!(
+                effects.contains(&Effect::WakeAt(due)),
+                "{policy}: {effects:?}"
+            );
+
+            // The next copy gets the new time.
+            let (_, effects) = rig.copy(600, Direction::Incoming, text("b"));
+            let due = Mono(600 + new * 1_000);
+            assert!(
+                effects.contains(&Effect::WakeAt(due)),
+                "{policy}: {effects:?}"
+            );
+        }
+    }
 }

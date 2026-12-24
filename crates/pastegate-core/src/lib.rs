@@ -18,4 +18,4 @@ pub use config::{Config, ConfigDoc, ConfigError, Policy, Preset};
 pub use engine::{Effect, Engine, Event, Hold, Reason};
 pub use files::{ConfigFile, StateFile};
 pub use item::{AppId, ClipText, Direction, Fact, Item, ItemId, Kind, Marking, PerDirection};
-pub use time::{Mono, Now, Wall, Window, WindowLength};
+pub use time::{BootId, Mono, Now, Wall, Window, WindowLength};
