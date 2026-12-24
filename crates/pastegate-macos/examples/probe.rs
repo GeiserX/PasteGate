@@ -39,7 +39,8 @@ mod mac {
     use std::time::{Duration, Instant};
 
     use pastegate_macos::{
-        Change, Clipboard, Direction, Gate, Gates, Item, Origin, ReadOptions, Snapshot, Watcher,
+        Change, Clipboard, Direction, Gate, Gates, Item, Origin, QUIET_TIME, ReadOptions, Snapshot,
+        Watcher,
     };
 
     type Answer = Result<String, Box<dyn Error>>;
@@ -65,8 +66,15 @@ mod mac {
                 Err(error) => println!("= error: {error}"),
             }
         }
-        if probe.saved.is_some() {
-            eprintln!("restore: {:?}", probe.restore());
+        // The end of the process would also end a write that still waits for a
+        // download, so try again until one is done.
+        let end = Instant::now() + Duration::from_secs(40);
+        while probe.saved.is_some() && Instant::now() < end {
+            let restored = probe.restore();
+            eprintln!("restore: {restored:?}");
+            if restored.is_err() {
+                thread::sleep(Duration::from_secs(1));
+            }
         }
         for direction in Direction::ALL {
             eprintln!("reset {direction}: {:?}", probe.gates.reset(direction));
@@ -106,18 +114,26 @@ mod mac {
                 ["share", text] => {
                     let shared = transient(text);
                     let start = Instant::now();
-                    let report = self.clipboard.share(&self.gates, &shared, options)?;
+                    let report = self.clipboard.share(
+                        &self.gates,
+                        self.clipboard.count(),
+                        &shared,
+                        options,
+                    )?;
                     format!("{report:?} in {:?}", start.elapsed())
                 }
                 ["interrupt", shared, private] => {
                     let private = transient(private);
+                    let count = self.clipboard.count();
+                    // Past the wait of the share, so the gate is open.
+                    thread::sleep(QUIET_TIME);
                     let user = thread::spawn(move || {
                         thread::sleep(Duration::from_millis(150));
                         Clipboard::general().write(&private)
                     });
-                    let report = self
-                        .clipboard
-                        .share(&self.gates, &transient(shared), options)?;
+                    let report =
+                        self.clipboard
+                            .share(&self.gates, count, &transient(shared), options)?;
                     user.join().map_err(|_| "the other app failed")??;
                     format!("{report:?}")
                 }
@@ -141,8 +157,10 @@ mod mac {
                     Duration::from_millis(timeout.parse()?),
                 )?,
                 ["deliver"] => {
-                    let held = self.held.take().ok_or("nothing is held")?;
-                    format!("{:?}", self.clipboard.deliver(&held)?)
+                    let written = use_up(&mut self.held, "nothing is held", |held| {
+                        Ok(self.clipboard.deliver(held)?)
+                    })?;
+                    format!("{written:?}")
                 }
                 ["save"] => {
                     let count = self.clipboard.count();
@@ -195,14 +213,44 @@ mod mac {
         }
 
         fn restore(&mut self) -> Answer {
-            let saved = self.saved.take().ok_or("nothing is saved")?;
-            self.gates.set(Direction::Outgoing, Gate::Closed)?;
-            let written = self.clipboard.write(&saved)?;
-            // The daemon looks at a new copy for about a second. It must find
-            // the gate closed, or the restored copy goes to the other devices.
-            thread::sleep(Duration::from_secs(2));
+            let written = use_up(&mut self.saved, "nothing is saved", |saved| {
+                self.gates.set(Direction::Outgoing, Gate::Closed)?;
+                Ok(self.clipboard.write(saved)?)
+            })?;
+            // The daemon must find the gate closed when it looks at the new
+            // copy, or the restored copy goes to the other devices.
+            thread::sleep(QUIET_TIME);
             Ok(format!("{written:?}"))
         }
+    }
+
+    /// Runs `work` with the value and drops the value only after a success. It can
+    /// be the only copy, and a write that failed or still waits can need it again.
+    fn use_up<T, R>(
+        slot: &mut Option<T>,
+        missing: &str,
+        work: impl FnOnce(&T) -> Result<R, Box<dyn Error>>,
+    ) -> Result<R, Box<dyn Error>> {
+        let done = work(slot.as_ref().ok_or(missing)?)?;
+        *slot = None;
+        Ok(done)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_failure_keeps_the_only_copy() {
+        use pastegate_macos::Error::WriteStillRunning;
+
+        let mut slot = Some("copy");
+        assert!(
+            use_up(&mut slot, "missing", |_| Err::<(), _>(
+                WriteStillRunning.into()
+            ))
+            .is_err()
+        );
+        assert_eq!(slot, Some("copy"));
+        assert!(use_up(&mut slot, "missing", |_| Ok(())).is_ok());
+        assert_eq!(slot, None);
     }
 
     /// Marked, so clipboard managers do not store it.

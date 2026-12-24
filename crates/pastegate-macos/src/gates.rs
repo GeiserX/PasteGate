@@ -2,9 +2,10 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFNumber, CFPreferencesAppSynchronize, CFPreferencesCopyAppValue,
-    CFPreferencesCopyValue, CFPreferencesSetValue, CFPreferencesSynchronize, CFPropertyList,
-    CFRetained, CFString, CFType, kCFPreferencesAnyHost, kCFPreferencesCurrentUser,
+    CFBoolean, CFDictionary, CFMutableDictionary, CFNumber, CFPreferencesAppSynchronize,
+    CFPreferencesCopyAppValue, CFPreferencesCopyValue, CFPreferencesSetValue,
+    CFPreferencesSynchronize, CFPropertyList, CFRetained, CFString, CFType, kCFPreferencesAnyHost,
+    kCFPreferencesCurrentUser,
 };
 
 use crate::{Error, Result};
@@ -94,16 +95,23 @@ pub enum ResetOutcome {
     ChangedByOthers,
 }
 
-/// What PasteGate last did to a key.
+/// A value that PasteGate gives a key.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ours {
+    /// What was there before PasteGate, also when that was nothing.
+    Original,
     Zero,
     Deleted,
 }
 
+/// The journal of one key.
 struct Entry {
-    ours: Ours,
+    /// The value from before PasteGate.
     previous: Option<CFRetained<CFPropertyList>>,
+    ours: Ours,
+    /// The value that a change was about to write. It stays here when the
+    /// process ends in the middle, and then the key can hold either value.
+    next: Option<Ours>,
 }
 
 /// The two gates of Universal Clipboard.
@@ -172,32 +180,8 @@ impl Gates {
     /// right after it. Wait 2 seconds after the last copy before opening it.
     pub fn set(&self, direction: Direction, gate: Gate) -> Result<()> {
         let _turn = turn();
-        let key = direction.key();
-        let current = read(&self.domain, key);
-        let previous = match self.entry(direction) {
-            Some(entry) if entry.ours.is(current.as_deref()) => entry.previous,
-            // The first change, or somebody else changed the key after us.
-            _ => current.clone(),
-        };
-
-        match gate {
-            Gate::Closed => {
-                // The journal goes first. A crash between the two steps then
-                // leaves an entry that does not match, and reset ignores it.
-                self.remember(direction, Ours::Zero, previous.as_deref())?;
-                write(&self.domain, key, Some(&CFNumber::new_i64(0)))?;
-            }
-            Gate::Open => match previous {
-                Some(value) if is_zero(&value) => {
-                    self.remember(direction, Ours::Deleted, Some(&value))?;
-                    write(&self.domain, key, None)?;
-                }
-                original => {
-                    write(&self.domain, key, original.as_deref())?;
-                    self.forget(direction)?;
-                }
-            },
-        }
+        let entry = self.begin(direction, gate)?;
+        self.finish(direction, entry)?;
 
         if self.gate(direction) == gate {
             Ok(())
@@ -206,6 +190,52 @@ impl Gates {
                 direction,
                 wanted: gate,
             })
+        }
+    }
+
+    /// Writes down what a change starts from and what it will write. From here
+    /// on the change can stop at any point, and the journal still knows both.
+    fn begin(&self, direction: Direction, gate: Gate) -> Result<Entry> {
+        let current = read(&self.domain, direction.key());
+        let entry = self.entry(direction);
+        let owned = entry.and_then(|entry| Some((entry.found(current.as_deref())?, entry)));
+        let (ours, previous) = match owned {
+            Some((ours, entry)) => (ours, entry.previous),
+            // The first change, or somebody else changed the key after us.
+            None => (Ours::Original, current),
+        };
+        let next = match gate {
+            Gate::Closed => Ours::Zero,
+            // The original value was a closed gate.
+            Gate::Open if previous.as_deref().is_some_and(is_zero) => Ours::Deleted,
+            Gate::Open => Ours::Original,
+        };
+        let entry = Entry {
+            previous,
+            ours,
+            next: Some(next),
+        };
+        self.remember(direction, &entry)?;
+        Ok(entry)
+    }
+
+    /// Makes the change that [`Gates::begin`] wrote down.
+    fn finish(&self, direction: Direction, mut entry: Entry) -> Result<()> {
+        let Some(next) = entry.next.take() else {
+            return Ok(());
+        };
+        let zero = CFNumber::new_i64(0);
+        let value: Option<&CFPropertyList> = match next {
+            Ours::Original => entry.previous.as_deref(),
+            Ours::Zero => Some(&zero),
+            Ours::Deleted => None,
+        };
+        write(&self.domain, direction.key(), value)?;
+        if next == Ours::Original {
+            self.forget(direction)
+        } else {
+            entry.ours = next;
+            self.remember(direction, &entry)
         }
     }
 
@@ -218,7 +248,7 @@ impl Gates {
             return Ok(ResetOutcome::NothingToDo);
         };
         let key = direction.key();
-        let outcome = if entry.ours.is(read(&self.domain, key).as_deref()) {
+        let outcome = if entry.found(read(&self.domain, key).as_deref()).is_some() {
             write(&self.domain, key, entry.previous.as_deref())?;
             match entry.previous {
                 Some(_) => ResetOutcome::Restored,
@@ -244,33 +274,29 @@ impl Gates {
         // keys are CFString and its values are CoreFoundation objects.
         let stored =
             unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(stored) };
-        let ours = stored.get(&CFString::from_static_str("closed"))?;
+        let state = |name| {
+            let value = stored.get(&CFString::from_static_str(name))?;
+            Ours::named(&value.downcast_ref::<CFString>()?.to_string())
+        };
         Some(Entry {
-            ours: if is_zero(&ours) {
-                Ours::Deleted
-            } else {
-                Ours::Zero
-            },
             previous: stored.get(&CFString::from_static_str("previous")),
+            ours: state("ours")?,
+            next: state("next"),
         })
     }
 
-    fn remember(
-        &self,
-        direction: Direction,
-        ours: Ours,
-        previous: Option<&CFPropertyList>,
-    ) -> Result<()> {
-        let closed_key = CFString::from_static_str("closed");
-        let previous_key = CFString::from_static_str("previous");
-        let closed: &CFType = CFBoolean::new(ours == Ours::Zero);
-        let entry = match previous {
-            Some(value) => {
-                CFDictionary::from_slices(&[&*closed_key, &*previous_key], &[closed, value])
-            }
-            None => CFDictionary::from_slices(&[&*closed_key], &[closed]),
-        };
-        write(&self.journal, direction.key(), Some(entry.as_opaque()))
+    fn remember(&self, direction: Direction, entry: &Entry) -> Result<()> {
+        let stored = CFMutableDictionary::<CFString, CFType>::empty();
+        let ours = CFString::from_static_str(entry.ours.name());
+        stored.set(&CFString::from_static_str("ours"), &ours);
+        if let Some(next) = entry.next {
+            let next = CFString::from_static_str(next.name());
+            stored.set(&CFString::from_static_str("next"), &next);
+        }
+        if let Some(previous) = &entry.previous {
+            stored.set(&CFString::from_static_str("previous"), previous);
+        }
+        write(&self.journal, direction.key(), Some(stored.as_opaque()))
     }
 
     fn forget(&self, direction: Direction) -> Result<()> {
@@ -279,11 +305,33 @@ impl Gates {
 }
 
 impl Ours {
-    fn is(self, current: Option<&CFPropertyList>) -> bool {
+    fn name(self) -> &'static str {
         match self {
-            Self::Zero => current.is_some_and(is_zero),
-            Self::Deleted => current.is_none(),
+            Self::Original => "original",
+            Self::Zero => "zero",
+            Self::Deleted => "deleted",
         }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        [Self::Original, Self::Zero, Self::Deleted]
+            .into_iter()
+            .find(|ours| ours.name() == name)
+    }
+}
+
+impl Entry {
+    /// Which of our values the key holds. `None` means that somebody else
+    /// changed it.
+    fn found(&self, current: Option<&CFPropertyList>) -> Option<Ours> {
+        [Some(self.ours), self.next]
+            .into_iter()
+            .flatten()
+            .find(|ours| match ours {
+                Ours::Original => current == self.previous.as_deref(),
+                Ours::Zero => current.is_some_and(is_zero),
+                Ours::Deleted => current.is_none(),
+            })
     }
 }
 
@@ -403,6 +451,60 @@ mod tests {
         gates.set(Direction::Outgoing, Gate::Open).unwrap();
         assert_eq!(gates.reset(Direction::Outgoing), Ok(ResetOutcome::Restored));
         assert_eq!(number(&gates), Some(0));
+    }
+
+    #[test]
+    fn a_change_that_stops_halfway_keeps_the_original_value() {
+        for original in [None, Some(0), Some(45)] {
+            for first in [Gate::Open, Gate::Closed] {
+                for (second, written) in [
+                    (Gate::Open, false),
+                    (Gate::Open, true),
+                    (Gate::Closed, false),
+                    (Gate::Closed, true),
+                ] {
+                    let gates = TestGates::new();
+                    if let Some(value) = original {
+                        put(&gates, OUT, value);
+                    }
+                    let interrupted = || {
+                        gates.set(Direction::Outgoing, first).unwrap();
+                        let entry = gates.begin(Direction::Outgoing, second).unwrap();
+                        if written {
+                            // Stops before the journal says that it is done.
+                            let halfway = read(&gates.journal, OUT);
+                            gates.finish(Direction::Outgoing, entry).unwrap();
+                            write(&gates.journal, OUT, halfway.as_deref()).unwrap();
+                        }
+                    };
+                    let case = format!("{original:?}, {first}, {second}, {written}");
+                    interrupted();
+                    gates.reset(Direction::Outgoing).unwrap();
+                    assert_eq!(number(&gates), original, "reset after {case}");
+
+                    // An app that starts again closes the gate first.
+                    interrupted();
+                    gates.set(Direction::Outgoing, Gate::Closed).unwrap();
+                    assert_eq!(number(&gates), Some(0));
+                    gates.reset(Direction::Outgoing).unwrap();
+                    assert_eq!(number(&gates), original, "restart after {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_foreign_value_after_an_interrupted_change_stays() {
+        let gates = TestGates::new();
+        put(&gates, OUT, 0);
+        gates.set(Direction::Outgoing, Gate::Open).unwrap();
+        gates.begin(Direction::Outgoing, Gate::Closed).unwrap();
+        put(&gates, OUT, 30);
+        assert_eq!(
+            gates.reset(Direction::Outgoing),
+            Ok(ResetOutcome::ChangedByOthers)
+        );
+        assert_eq!(number(&gates), Some(30));
     }
 
     #[test]

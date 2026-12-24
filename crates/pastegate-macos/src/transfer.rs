@@ -55,6 +55,8 @@ pub struct Held {
     /// What is on the clipboard now. [`Error::WriteStillRunning`] means that
     /// macOS still downloads the item. It can be pasted until that ends, at most
     /// 30 seconds, and then the earlier clipboard comes back without a new call.
+    /// After any other error the item stays on the clipboard until the next
+    /// write, also after [`Error::WriteNotStarted`].
     pub put_back: Result<PutBack>,
 }
 
@@ -69,25 +71,46 @@ pub enum PutBack {
 
 impl Clipboard {
     /// Shares one item with the other devices and closes the outgoing gate
-    /// again, whatever happens. This takes [`SHARE_TIME`].
+    /// again, whatever happens. This takes [`SHARE_TIME`], and before that up to
+    /// [`QUIET_TIME`].
+    ///
+    /// `expected` is the change count of the copy that `snapshot` was read from.
+    ///
+    /// What this guarantees about every other copy:
+    ///
+    /// - The gate opens only when the copy `expected` has been on the clipboard
+    ///   for [`QUIET_TIME`], so the daemon no longer looks at it or at an earlier
+    ///   one. If another copy is there or comes during the wait, the gate stays
+    ///   closed and the report says [`Error::Changed`]. Nothing was exposed.
+    /// - A copy made while the gate is open can cross. It is written again
+    ///   behind the closed gate, which takes it back, and it is reported in
+    ///   [`ShareReport::exposed`]. A device that read it in between keeps it.
+    /// - One gap stays: a copy made in the few microseconds between the last
+    ///   check and our write is lost, and it is not reported.
     ///
     /// macOS changes its offer at most once a second. A share that follows
     /// another change sooner than that can be lost without an error.
     ///
     /// Only the end of the process, such as SIGKILL, can leave the gate open.
     /// So close it at every start.
+    ///
+    /// [`QUIET_TIME`]: crate::QUIET_TIME
     pub fn share(
         &self,
         gates: &Gates,
+        expected: isize,
         snapshot: &Snapshot,
         options: ReadOptions,
     ) -> Result<ShareReport> {
-        self.share_while(gates, snapshot, options, || thread::sleep(SHARE_TIME))
+        self.share_while(gates, expected, snapshot, options, || {
+            thread::sleep(SHARE_TIME);
+        })
     }
 
     fn share_while(
         &self,
         gates: &Gates,
+        start: isize,
         snapshot: &Snapshot,
         options: ReadOptions,
         wait: impl FnOnce(),
@@ -95,7 +118,12 @@ impl Clipboard {
         if gates.sharing() == Sharing::Disabled {
             return Err(Error::SharingDisabled);
         }
-        let start = self.count();
+        if let Err(error) = self.wait_until_quiet(start) {
+            return Ok(ShareReport {
+                written: Err(error),
+                exposed: None,
+            });
+        }
         let open = OpenGate::open(gates)?;
         // Only over the clipboard from before the gate opened. A newer copy is
         // the user's, and it is exposed.
@@ -232,6 +260,7 @@ fn gates_closed(gates: &Gates) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::time::Instant;
 
     use super::*;
     use crate::testing::{TestClipboard, TestGates, text};
@@ -261,7 +290,7 @@ mod tests {
         gates.set(Direction::Outgoing, Gate::Closed).unwrap();
         let mut during = None;
         let report = clipboard
-            .share_while(&gates, &text("one"), OPTIONS, || {
+            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
                 during = Some(gates.gate(Direction::Outgoing));
             })
             .unwrap();
@@ -272,10 +301,94 @@ mod tests {
     }
 
     #[test]
+    fn share_opens_the_gate_only_over_a_quiet_clipboard() {
+        let (gates, mut clipboard) = (TestGates::new(), TestClipboard::new());
+        let quiet = Duration::from_millis(400);
+        clipboard.quiet_time(quiet);
+        gates.set(Direction::Outgoing, Gate::Closed).unwrap();
+        clipboard.other_app().write(&text("private")).unwrap();
+        let copied = Instant::now();
+        let mut opened = None;
+        let share = |opened: &mut Option<Duration>| {
+            let count = clipboard.count();
+            clipboard.share_while(&gates, count, &text("one"), OPTIONS, || {
+                *opened = Some(copied.elapsed());
+            })
+        };
+        let report = share(&mut opened).unwrap();
+        assert!(report.written.is_ok());
+        assert!(opened.unwrap() >= quiet, "opened after {opened:?}");
+
+        // A copy that was seen long enough ago needs no further wait.
+        clipboard.count();
+        thread::sleep(quiet);
+        let start = Instant::now();
+        assert!(share(&mut opened).unwrap().written.is_ok());
+        assert!(start.elapsed() < quiet / 2, "waited {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_copy_made_before_the_gate_opens_keeps_it_closed() {
+        for quiet in [Duration::ZERO, Duration::from_millis(400)] {
+            let (gates, mut clipboard) = (TestGates::new(), TestClipboard::new());
+            clipboard.quiet_time(quiet);
+            gates.set(Direction::Outgoing, Gate::Closed).unwrap();
+            let approved = clipboard.write(&text("one")).unwrap().count;
+            let user = clipboard.other_app();
+            let report = thread::scope(|scope| {
+                // Before the share, or in the middle of its wait.
+                let copy = scope.spawn(|| {
+                    thread::sleep(quiet / 4);
+                    user.write(&text("private")).unwrap();
+                });
+                if quiet.is_zero() {
+                    copy.join().unwrap();
+                }
+                clipboard.share_while(&gates, approved, &text("one"), OPTIONS, || {
+                    panic!("the gate opened over a copy that nobody approved")
+                })
+            });
+            let report = report.unwrap();
+            assert_eq!(report.written, Err(Error::Changed));
+            assert_eq!(report.exposed, None);
+            assert_eq!(content(&clipboard).as_deref(), Some("private"));
+        }
+    }
+
+    #[test]
+    fn a_copy_made_before_our_write_is_taken_back() {
+        let (gates, mut clipboard) = (TestGates::new(), TestClipboard::new());
+        gates.set(Direction::Outgoing, Gate::Closed).unwrap();
+        let user = clipboard.other_app();
+        clipboard.delay_writes(Duration::from_millis(500));
+        let report = thread::scope(|scope| {
+            scope.spawn(|| {
+                while gates.gate(Direction::Outgoing) == Gate::Closed {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                user.write(&text("private")).unwrap();
+            });
+            clipboard.share(&gates, clipboard.count(), &text("one"), OPTIONS)
+        });
+        let report = report.unwrap();
+        assert_eq!(report.written, Err(Error::Changed));
+        let exposed = report.exposed.expect("the copy was exposed");
+        assert_eq!(exposed.change.origin, Origin::Local);
+        assert!(matches!(
+            exposed.withdrawn,
+            Ok(Withdrawal::Rewritten { .. })
+        ));
+        assert_eq!(content(&clipboard).as_deref(), Some("private"));
+        assert_eq!(gates.gate(Direction::Outgoing), Gate::Closed);
+    }
+
+    #[test]
     fn share_closes_the_gate_after_a_panic() {
         let (gates, clipboard) = (TestGates::new(), TestClipboard::new());
         let result = catch_unwind(AssertUnwindSafe(|| {
-            clipboard.share_while(&gates, &text("one"), OPTIONS, || panic!("on purpose"))
+            clipboard.share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
+                panic!("on purpose")
+            })
         }));
         assert!(result.is_err());
         assert_eq!(gates.gate(Direction::Outgoing), Gate::Closed);
@@ -299,7 +412,7 @@ mod tests {
         gates.switch_sharing_off();
         let before = clipboard.count();
         assert_eq!(
-            clipboard.share(&gates, &text("one"), OPTIONS),
+            clipboard.share(&gates, before, &text("one"), OPTIONS),
             Err(Error::SharingDisabled)
         );
         assert_eq!(clipboard.count(), before);
@@ -311,7 +424,7 @@ mod tests {
         let user = clipboard.other_app();
         let mut user_count = 0;
         let report = clipboard
-            .share_while(&gates, &text("one"), OPTIONS, || {
+            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
                 user_count = user.write(&text("private")).unwrap().count;
             })
             .unwrap();
@@ -332,7 +445,7 @@ mod tests {
         let (gates, clipboard) = (TestGates::new(), TestClipboard::new());
         let phone = clipboard.other_app();
         let report = clipboard
-            .share_while(&gates, &text("one"), OPTIONS, || {
+            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
                 phone.write(&remote("two")).unwrap();
             })
             .unwrap();
@@ -418,7 +531,7 @@ mod tests {
             timeout: Duration::from_millis(100),
             ..OPTIONS
         };
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let held = clipboard
             .hold(&clipboard.current(), Some(&text("earlier")), options)
             .unwrap();
