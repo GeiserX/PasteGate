@@ -4,6 +4,7 @@ use pastegate_core::*;
 
 pub const SECRET: &str = "hunter2-clipboard-secret";
 pub const BASE: u64 = 1_800_000_000_000;
+pub const BOOT: BootId = BootId(0x94e7_239c);
 
 pub fn config(text: &str) -> Config {
     text.parse().expect("valid test configuration")
@@ -43,7 +44,7 @@ impl Rig {
         windows: PerDirection<Option<Window>>,
         now: Now,
     ) -> Self {
-        let (engine, start) = Engine::start(config, windows, now);
+        let (engine, start) = Engine::start(config, windows, now, BOOT);
         Self { engine, start }
     }
 

@@ -149,7 +149,7 @@ fn an_edit_with_an_invalid_result_changes_nothing() {
     names.sort();
     assert_eq!(
         names,
-        ["config.lock", "config.toml"],
+        ["config.toml", "config.toml.lock"],
         "no temporary file stays"
     );
 }
@@ -235,6 +235,8 @@ fn windows_are_stored_and_a_damaged_file_means_none() {
         outgoing: Some(Window {
             opened: Wall(BASE),
             ends: Wall(BASE + 60_000),
+            deadline: Mono(60_005),
+            boot: BootId(u128::MAX - 1),
         }),
     };
     state.save(&windows).unwrap();
@@ -243,6 +245,10 @@ fn windows_are_stored_and_a_damaged_file_means_none() {
         "[outgoing]\nopened_ms = 1\n",
         "[outgoing]\nopened_ms = -1\nends_ms = 5\n",
         "\0",
+        // One good window and one that ends before it starts.
+        "[outgoing]\nopened_ms = 1\nends_ms = 5\ndeadline_ms = 4\nboot = \"1\"\n\
+         [incoming]\nopened_ms = 5\nends_ms = 1\ndeadline_ms = 4\nboot = \"1\"\n",
+        "[outgoing]\nopened_ms = 1\nends_ms = 5\ndeadline_ms = 4\nboot = \"x\"\n",
     ] {
         fs::write(&path, damaged).unwrap();
         assert_eq!(state.load(), PerDirection::default());
@@ -260,4 +266,44 @@ fn the_example_in_the_design_is_valid() {
         .and_then(|rest| rest.split("```").next())
         .expect("DESIGN.md has a TOML example");
     config(example);
+}
+
+/// The lock must not be the configuration, whatever its name is, and it must not
+/// empty a file that has the name of the lock.
+#[test]
+fn the_lock_never_damages_a_file() {
+    let folder = tempfile::tempdir().unwrap();
+    for name in ["settings.lock", "lock", "settings"] {
+        let path = folder.path().join(name);
+        fs::write(&path, GOOD).unwrap();
+        let file = ConfigFile::new(&path);
+        assert!(
+            file.edit(|doc| *doc.document_mut() = Default::default())
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), GOOD, "{name}");
+        file.edit(|doc| doc.apply_preset(Preset::Nothing)).unwrap();
+        assert!(file.load().is_ok(), "{name}");
+    }
+    // The lock of `settings` has the name of the first file.
+    let first = ConfigFile::new(folder.path().join("settings.lock"));
+    assert!(first.load().is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn writers_through_a_link_and_through_the_file_share_one_lock() {
+    let folder = tempfile::tempdir().unwrap();
+    let real = folder.path().join("real.toml");
+    let link = folder.path().join("config.toml");
+    fs::write(&real, GOOD).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    for path in [&real, &link] {
+        ConfigFile::new(path)
+            .edit(|_| {
+                let lock = fs::File::open(folder.path().join("real.toml.lock")).unwrap();
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            })
+            .unwrap();
+    }
 }

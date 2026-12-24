@@ -175,6 +175,21 @@ impl Config {
         self.delay
     }
 
+    /// Whether every copy in `direction` gets the same decision under both
+    /// configurations. The two times do not count, because they do not decide.
+    /// Neither do the rules for the other direction.
+    pub(crate) fn decides_like(&self, other: &Self, direction: Direction) -> bool {
+        let rules = |config: &Self| -> Vec<Rule> {
+            let concerned = config.rules.iter().filter(|rule| rule.concerns(direction));
+            concerned.cloned().collect()
+        };
+        let (left, right) = (rules(self), rules(other));
+        self.allow_concealed == other.allow_concealed
+            && self.default_policy(direction) == other.default_policy(direction)
+            && left.len() == right.len()
+            && left.iter().zip(&right).all(|(a, b)| a.decides_like(b))
+    }
+
     /// Whether the protection of concealed and transient content is off.
     pub fn allow_concealed(&self) -> bool {
         self.allow_concealed
