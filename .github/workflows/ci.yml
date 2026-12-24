@@ -43,10 +43,23 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --locked -p pastegate-core
 
+  # Private clipboards and settings only. The live tests between two Macs stay ignored.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p pastegate-macos --all-targets -- -D warnings
+      - run: cargo test --locked -p pastegate-macos
+
   # The one check to require. It always reports, and passes only when every job passed.
   ci-ok:
     if: always()
-    needs: [lint, test]
+    needs: [lint, test, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -54,4 +67,4 @@ jobs:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "results: $RESULTS"
-          [ "$RESULTS" = "success success" ]
+          [ "$RESULTS" = "success success success" ]
