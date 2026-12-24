@@ -69,6 +69,27 @@ Another language is allowed only for something Rust cannot do.
 - PasteGate keeps no clipboard history. An item held for a decision lives in memory only.
 - Logs never contain clipboard contents, only the kind, the size and the decision.
 
-## Open question
+## How macOS enforces it
 
-Universal Clipboard has one switch for both directions and no public interface to control them separately. How PasteGate enforces each policy, and its exact limits, is being measured. The result goes here before the first release.
+Apple's clipboard daemon, `useractivityd`, reads two settings in the domain `com.apple.coreservices.useractivityd`. They are undocumented. The daemon reads them live, so no restart is needed.
+
+| Direction | Key | Closed | Open |
+| --- | --- | --- | --- |
+| Outgoing | `UASharedPboardLocalAdvertisementTime` | `0` | key deleted |
+| Incoming | `UASharedPboardRemoteAvailableTimeout` | `0` | key deleted |
+
+Measured between two Macs on macOS 26.6.1 and 26.7.4: each key closes its own direction and leaves the other one working.
+
+- **Share one item:** open the outgoing gate, write the content again, wait 0.3 s, close the gate. Another copy made in that time is shared too.
+- **Withdraw a shared item:** with the outgoing gate closed, write the content again as a normal copy. A copy marked `currentHostOnly` does not withdraw it.
+- **Do not relabel instead of closing the gate.** A normal copy that is marked `currentHostOnly` 0.5 s later can still be pasted on the other device.
+- **Hold an incoming item (default):** read the types, download the content into memory, put the earlier clipboard back, then ask. Until that finishes, the item can be pasted: about 60 ms for text and 1.3 s for 1 MB.
+- **Keep incoming blocked (strict mode):** the gate stays closed, so nothing can be pasted before approval. PasteGate cannot say what arrived, and approval must come while the other device still offers the item, 120 s by default on a Mac.
+- **Read the types of every arrival.** If nothing reads them, macOS ignores later arrivals.
+
+### Limits
+
+- Apple can remove or change these keys in any update. PasteGate checks itself after a macOS update and says so when a gate cannot be confirmed.
+- PasteGate deletes both keys when it quits, which returns Universal Clipboard to normal. A `reset` command does the same after a crash.
+- PasteGate changes the settings of another process, so it is not sandboxed and is not planned for the App Store.
+- Not tested yet: an iPhone as the other device, and macOS 27.
