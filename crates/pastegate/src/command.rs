@@ -12,10 +12,10 @@ pub enum Command {
     /// Sets a default policy.
     Set {
         /// For this direction.
-        #[serde(serialize_with = "direction")]
+        #[serde(serialize_with = "write_direction")]
         direction: Direction,
         /// The policy.
-        #[serde(serialize_with = "policy")]
+        #[serde(serialize_with = "write_policy")]
         policy: Policy,
     },
     /// Sets both default policies.
@@ -26,7 +26,7 @@ pub enum Command {
     /// Opens a timed window.
     Open {
         /// For this direction, or for both.
-        #[serde(serialize_with = "some_direction")]
+        #[serde(serialize_with = "write_directions")]
         direction: Option<Direction>,
         /// How long.
         minutes: u64,
@@ -34,7 +34,7 @@ pub enum Command {
     /// Ends a timed window early.
     End {
         /// For this direction, or for both.
-        #[serde(serialize_with = "some_direction")]
+        #[serde(serialize_with = "write_directions")]
         direction: Option<Direction>,
     },
     /// Shares the outgoing copy that waits under `manual`.
@@ -44,7 +44,7 @@ pub enum Command {
     /// Drops a copy that waits.
     Cancel {
         /// In this direction, or in both.
-        #[serde(serialize_with = "some_direction")]
+        #[serde(serialize_with = "write_directions")]
         direction: Option<Direction>,
     },
     /// Stops, and puts Universal Clipboard back as it was found.
@@ -83,15 +83,15 @@ pub fn preset_word(preset: Preset) -> &'static str {
     }
 }
 
-fn direction<S: Serializer>(value: &Direction, to: S) -> Result<S::Ok, S::Error> {
+fn write_direction<S: Serializer>(value: &Direction, to: S) -> Result<S::Ok, S::Error> {
     to.serialize_str(direction_word(*value))
 }
 
-fn some_direction<S: Serializer>(value: &Option<Direction>, to: S) -> Result<S::Ok, S::Error> {
+fn write_directions<S: Serializer>(value: &Option<Direction>, to: S) -> Result<S::Ok, S::Error> {
     value.map(direction_word).serialize(to)
 }
 
-fn policy<S: Serializer>(value: &Policy, to: S) -> Result<S::Ok, S::Error> {
+fn write_policy<S: Serializer>(value: &Policy, to: S) -> Result<S::Ok, S::Error> {
     to.serialize_str(value.as_str())
 }
 

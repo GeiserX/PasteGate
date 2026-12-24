@@ -74,11 +74,10 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
         _ => ConfigError::Io(error.to_string()),
     })?;
     let config = text.parse()?;
-    let only: OnlyRules =
-        toml_edit::de::from_str(&text).map_err(|error| ConfigError::Invalid {
-            line: None,
-            message: error.message().to_owned(),
-        })?;
+    let only: OnlyRules = toml_edit::de::from_str(&text).map_err(|error| ConfigError::Invalid {
+        line: None,
+        message: error.message().to_owned(),
+    })?;
     Ok(Loaded {
         config,
         rules: only.rules,
@@ -137,10 +136,9 @@ fn apply(doc: &mut ConfigDoc, edit: &Edit) -> bool {
         Edit::AskTimeout(seconds) => set_seconds(doc, "ask_timeout_seconds", *seconds),
         Edit::Delay(seconds) => set_seconds(doc, "delay_seconds", *seconds),
         Edit::AllowConcealed(allow) => set(doc.document_mut(), "allow_concealed", (*allow).into()),
-        Edit::AddRule(_)
-        | Edit::ChangeRule(..)
-        | Edit::RemoveRule(..)
-        | Edit::MoveRuleDown(..) => return edit_rules(doc.document_mut(), edit),
+        Edit::AddRule(_) | Edit::ChangeRule(..) | Edit::RemoveRule(..) | Edit::MoveRuleDown(..) => {
+            return edit_rules(doc.document_mut(), edit);
+        }
     }
     true
 }
@@ -223,7 +221,10 @@ fn write(table: &mut Table, rule: &RuleText) {
     // The core refuses a size that TOML cannot hold.
     let size = |bytes: u64| value(i64::try_from(bytes).unwrap_or(i64::MAX));
     for (key, new) in [
-        ("direction", rule.direction.map(|d| value(direction_word(d)))),
+        (
+            "direction",
+            rule.direction.map(|d| value(direction_word(d))),
+        ),
         ("app", rule.app.as_deref().map(value)),
         ("kind", rule.kind.map(|kind| value(kind_word(kind)))),
         ("min_bytes", rule.min_bytes.map(size)),

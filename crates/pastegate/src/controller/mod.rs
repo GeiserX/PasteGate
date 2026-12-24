@@ -14,8 +14,8 @@ use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 
 use pastegate_core::{
-    AppId, ConfigError, ConfigFile, Direction, Effect, Engine, Event, Hold, Item, ItemId, Kind,
-    Mono, Now, PerDirection, Policy, Preset, Reason, StateFile, Window, WindowLength,
+    AppId, BootId, ConfigError, ConfigFile, Direction, Effect, Engine, Event, Hold, Item, ItemId,
+    Kind, Mono, Now, PerDirection, Policy, Preset, Reason, StateFile, Window, WindowLength,
 };
 use pastegate_macos::{
     Access, Change, Error, Gate, GateStatus, Marks, Origin, PutBack, Sharing, Snapshot, Withdrawal,
@@ -152,7 +152,8 @@ enum Topic {
     Leak,
 }
 
-/// Where a waiting incoming copy is. An outgoing one is always on the clipboard.
+/// Where the content of a waiting copy is. An outgoing copy stays on the
+/// clipboard all the time, and `Memory` holds what the preview shows.
 #[derive(Debug, Clone)]
 enum Place {
     Clipboard,
@@ -221,6 +222,7 @@ pub struct Controller<M, S> {
     leak_seen: Option<Mono>,
     notice: Option<String>,
     resets: Vec<Reply>,
+    finished: bool,
     shown: Option<(Status, Settings)>,
 }
 
@@ -235,7 +237,7 @@ type FileMark = (u64, i64, i64, u64);
 impl<M: Mac, S: Screen> Controller<M, S> {
     /// Starts. The first thing it does is to close the outgoing gate: if the
     /// last process was killed during a share, it is open.
-    pub fn start(mac: M, screen: S, paths: Paths, first_run: bool, now: Now) -> Self {
+    pub fn start(mac: M, screen: S, paths: Paths, first_run: bool, now: Now, boot: BootId) -> Self {
         let closed = mac.set_gate(Direction::Outgoing, Gate::Closed);
         let path = paths.config();
         let mut created = Ok(());
@@ -244,16 +246,19 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         }
         let file = mark_of(&path);
         let loaded = created.and_then(|()| rules::load(&path));
-        let rules = loaded.as_ref().map(|loaded| loaded.rules.clone());
+        let rules = loaded
+            .as_ref()
+            .map_or_else(|_| Vec::new(), |loaded| loaded.rules.clone());
         let config_error = loaded.as_ref().err().cloned();
         let windows = StateFile::new(paths.state()).load();
-        let (engine, effects) = Engine::start(loaded.map(|loaded| loaded.config), windows, now);
+        let (engine, effects) =
+            Engine::start(loaded.map(|loaded| loaded.config), windows, now, boot);
         let mut this = Self {
             mac,
             screen,
             paths,
             engine,
-            rules: rules.unwrap_or_default(),
+            rules,
             file,
             config_error,
             state: State::Running,
@@ -276,6 +281,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             leak_seen: None,
             notice: None,
             resets: Vec::new(),
+            finished: false,
             shown: None,
         };
         this.note_gate(closed);
@@ -314,7 +320,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         [
             self.wake,
             self.settling.as_ref().map(|(_, at)| *at),
-            self.share.as_ref().map(|_| later(self.last.at, SHARE_AFTER)),
+            self.share
+                .as_ref()
+                .map(|_| later(self.last.at, SHARE_AFTER)),
             matches!(self.state, State::Pausing | State::Quitting)
                 .then(|| later(self.last.at, QUIET)),
             Some(self.check_at),
@@ -574,12 +582,14 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             Ok(content) => {
                 let facts = facts::of_snapshot(&content);
                 if count == self.last.count && self.needs_earlier() {
-                    self.earlier = Some((count, content));
+                    self.earlier = Some((count, content.clone()));
                 }
-                if let Some(held) = &self.held.outgoing
+                if let Some(held) = &mut self.held.outgoing
                     && held.change.count == count
                 {
-                    self.learned(now, Direction::Outgoing, held.id, facts);
+                    held.place = Place::Memory(content);
+                    let id = held.id;
+                    self.learned(now, Direction::Outgoing, id, facts);
                 }
             }
             // The newer copy is reported on its own.
@@ -801,8 +811,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 }
                 Effect::WindowsChanged(windows) => {
                     if let Err(error) = StateFile::new(self.paths.state()).save(&windows) {
-                        self.notice =
-                            Some(format!("The timed window ends at a restart: {error}."));
+                        self.notice = Some(format!("The timed window ends at a restart: {error}."));
                     }
                     self.set_gates();
                 }
@@ -1020,7 +1029,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     /// The engine drops what waits. The gates go back later, in
     /// [`Controller::finish_suspend`].
     fn suspend(&mut self, now: Now, state: State) {
-        if self.state == State::Quitting || (self.state == State::Paused && state != State::Quitting)
+        if self.state == State::Quitting
+            || (self.state == State::Paused && state != State::Quitting)
         {
             return;
         }
@@ -1038,6 +1048,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             State::Running => return,
             State::Paused => {}
             State::Pausing | State::Quitting => {
+                if self.finished {
+                    return;
+                }
                 if self.running.is_some() || !self.jobs.is_empty() {
                     return;
                 }
@@ -1064,10 +1077,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 }
                 self.note_gate(result);
                 if self.state == State::Quitting {
+                    self.finished = true;
                     self.screen.finished();
-                    // Once is enough. The process ends now.
-                }
-                if self.state == State::Pausing {
+                } else {
                     self.state = State::Paused;
                 }
             }
@@ -1089,9 +1101,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         }
         match command {
             Command::Status | Command::Reset => Ok(String::new()),
-            Command::Set { direction, policy } => {
-                self.edit(now, &Edit::Default(direction, policy))
-            }
+            Command::Set { direction, policy } => self.edit(now, &Edit::Default(direction, policy)),
             Command::Preset { number } => {
                 let preset = Preset::ALL.get(number).ok_or("unknown preset")?;
                 self.edit(now, &Edit::Preset(*preset))
@@ -1183,24 +1193,19 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             // It was allowed by the old settings.
             self.share = None;
         }
-        self.feed(
-            now,
-            Event::ConfigLoaded(loaded.map(|loaded| loaded.config)),
-        );
+        self.feed(now, Event::ConfigLoaded(loaded.map(|loaded| loaded.config)));
         self.set_gates();
     }
 
     /// The content of a waiting copy, for a user who asks to see it.
     fn preview(&self, id: ItemId) -> Option<Snapshot> {
-        if let Some(held) = &self.held.incoming
-            && held.id == id
-            && let Place::Memory(content) = &held.place
-        {
-            return Some(content.clone());
-        }
-        let held = self.held.outgoing.as_ref().filter(|held| held.id == id)?;
-        let (count, content) = self.earlier.as_ref()?;
-        (*count == held.change.count).then(|| content.clone())
+        Direction::ALL.into_iter().find_map(|direction| {
+            let held = self.held.get(direction).as_ref()?;
+            match &held.place {
+                Place::Memory(content) if held.id == id => Some(content.clone()),
+                _ => None,
+            }
+        })
     }
 
     // ---- What the user sees ----

@@ -1,0 +1,1150 @@
+//! The controller with a made-up Mac: a clipboard, Apple's daemon, a phone and a
+//! clock that only the test moves.
+//!
+//! The daemon here is stricter than the real one. It looks at a new copy at every
+//! moment for 2 seconds, and what it sees while the outgoing gate is open counts
+//! as leaked.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
+use std::sync::mpsc;
+
+use pastegate_core::Wall;
+use pastegate_macos::{self as macos, Exposed, Item as Content, ShareReport, Written};
+
+use super::*;
+use crate::command::POLICIES;
+
+const STEP: u64 = 10;
+const LOOKS_FOR: u64 = 2000;
+const CHANGES_OFFER_EVERY: u64 = 1000;
+const BOOT: BootId = BootId(1);
+const TEXT: &str = "public.utf8-plain-text";
+const REMOTE: &str = "com.apple.is-remote-clipboard";
+const CONCEALED: &str = "org.nspasteboard.ConcealedType";
+
+struct World {
+    ms: u64,
+    count: isize,
+    origin: Origin,
+    content: Snapshot,
+    changed_at: u64,
+    changed_before: u64,
+    app: Option<&'static str>,
+    gates: PerDirection<Gate>,
+    found: PerDirection<Gate>,
+    gate_fails: bool,
+    access: Access,
+    download: u64,
+    busy: Option<(Job, u64)>,
+    late_write: Option<(u64, Snapshot)>,
+    /// What the daemon saw while the outgoing gate was open.
+    seen: BTreeSet<String>,
+    /// What the phone really got. The daemon loses offers that come too soon.
+    on_phone: BTreeSet<String>,
+    downloads: usize,
+    news: VecDeque<Message>,
+    reported: isize,
+    prompts: Vec<Prompt>,
+    open_prompts: BTreeSet<ItemId>,
+    status: Option<Status>,
+    settings: Settings,
+    finished: bool,
+}
+
+type Shared = Rc<RefCell<World>>;
+
+fn text(name: &str) -> Snapshot {
+    Snapshot::new(vec![Content::new().with(TEXT, name)])
+}
+
+fn marked(name: &str, mark: &str) -> Snapshot {
+    Snapshot::new(vec![Content::new().with(TEXT, name).with(mark, "")])
+}
+
+impl World {
+    fn new() -> Shared {
+        Rc::new(RefCell::new(Self {
+            ms: 1_000_000,
+            count: 7,
+            origin: Origin::Local,
+            content: Snapshot::new(Vec::new()),
+            changed_at: 0,
+            changed_before: 0,
+            app: None,
+            gates: PerDirection {
+                incoming: Gate::Open,
+                outgoing: Gate::Open,
+            },
+            found: PerDirection {
+                incoming: Gate::Open,
+                outgoing: Gate::Open,
+            },
+            gate_fails: false,
+            access: Access::Allowed,
+            download: 50,
+            busy: None,
+            late_write: None,
+            seen: BTreeSet::new(),
+            on_phone: BTreeSet::new(),
+            downloads: 0,
+            news: VecDeque::new(),
+            reported: 0,
+            prompts: Vec::new(),
+            open_prompts: BTreeSet::new(),
+            status: None,
+            settings: Settings::default(),
+            finished: false,
+        }))
+    }
+
+    fn put(&mut self, origin: Origin, content: Snapshot) -> isize {
+        self.count += 1;
+        self.origin = origin;
+        self.content = content;
+        self.changed_before = std::mem::replace(&mut self.changed_at, self.ms);
+        self.count
+    }
+
+    fn current(&self) -> Change {
+        let types = self.content.items().iter().flat_map(Content::types);
+        Change {
+            count: self.count,
+            origin: self.origin,
+            kind: self.content.kind(),
+            marks: self.content.marks(),
+            size: None,
+            source_app: match self.origin {
+                Origin::Local => self.app.map(macos::AppId::new),
+                _ => None,
+            },
+            types: types.map(|(name, _)| name.to_owned()).collect(),
+        }
+    }
+
+    fn step(&mut self) {
+        self.ms += STEP;
+        if self.gates.outgoing == Gate::Open
+            && self.origin != Origin::Remote
+            && self.ms - self.changed_at <= LOOKS_FOR
+            && let Some(name) = self.content.text()
+        {
+            self.seen.insert(name.to_owned());
+            if self.changed_at - self.changed_before >= CHANGES_OFFER_EVERY {
+                self.on_phone.insert(name.to_owned());
+            }
+        }
+        if let Some((job, end)) = self.busy.take() {
+            if self.ms >= end {
+                let outcome = self.finish(job);
+                self.news.push_back(Message::Done(outcome));
+            } else {
+                self.busy = Some((job, end));
+            }
+        }
+        if let Some((_, content)) = self.late_write.take_if(|(at, _)| self.ms >= *at) {
+            self.put(Origin::Own, content);
+        }
+        if self.ms.is_multiple_of(100) && self.reported != self.count {
+            self.reported = self.count;
+            self.news.push_back(Message::Changed(self.current()));
+        }
+    }
+
+    /// The first part of a job.
+    fn begin(&mut self, job: Job) {
+        assert!(self.busy.is_none(), "two jobs at once");
+        let end = match &job {
+            Job::Share { count, marks }
+                if self.count == *count && self.content.marks() == *marks =>
+            {
+                self.gates.outgoing = Gate::Open;
+                let content = self.content.clone();
+                self.put(Origin::Own, content);
+                self.ms + 300
+            }
+            Job::TakeOff { keep: true, .. } => {
+                self.downloads += 1;
+                self.ms + self.download.min(34_000)
+            }
+            _ => self.ms,
+        };
+        self.busy = Some((job, end));
+    }
+
+    fn finish(&mut self, job: Job) -> Outcome {
+        match job {
+            Job::Look => Outcome::Looked(self.current()),
+            Job::Read(count) if self.access != Access::Allowed => {
+                Outcome::Read(count, Err(Error::AccessDenied))
+            }
+            Job::Read(count) if count != self.count => Outcome::Read(count, Err(Error::Changed)),
+            Job::Read(count) => Outcome::Read(count, Ok(self.content.clone())),
+            Job::TakeOff {
+                arrival,
+                earlier,
+                keep,
+            } => {
+                let count = arrival.count;
+                let earlier = earlier.unwrap_or_else(|| Snapshot::new(Vec::new()));
+                if self.count != count {
+                    return Outcome::TakenOff {
+                        count,
+                        item: keep.then_some(Err(Error::Changed)),
+                        put_back: Ok(PutBack::NewerCopy),
+                    };
+                }
+                if keep && self.download > 34_000 {
+                    self.late_write = Some((self.ms + self.download - 34_000, earlier));
+                    return Outcome::TakenOff {
+                        count,
+                        item: Some(Err(Error::TimedOut(Duration::from_secs(31)))),
+                        put_back: Err(Error::WriteStillRunning),
+                    };
+                }
+                let item = keep.then(|| Ok(self.content.clone()));
+                let count_now = self.put(Origin::Own, earlier);
+                Outcome::TakenOff {
+                    count,
+                    item,
+                    put_back: Ok(PutBack::Earlier(Written { count: count_now })),
+                }
+            }
+            Job::Share { count, marks } => {
+                if self.gates.outgoing == Gate::Closed {
+                    // It never opened.
+                    return if self.count == count && self.content.marks() != marks {
+                        Outcome::MarksChanged(self.current())
+                    } else {
+                        Outcome::NotShared(Error::Changed)
+                    };
+                }
+                self.gates.outgoing = Gate::Closed;
+                let exposed = (self.count != count + 1).then(|| {
+                    let change = self.current();
+                    let content = self.content.clone();
+                    let count = self.put(Origin::Own, content);
+                    Exposed {
+                        change,
+                        withdrawn: Ok(Withdrawal::Rewritten {
+                            written: Written { count },
+                            losses: Vec::new(),
+                        }),
+                    }
+                });
+                Outcome::Shared {
+                    content: self.content.clone(),
+                    report: ShareReport {
+                        written: Ok(Written { count: count + 1 }),
+                        exposed,
+                    },
+                }
+            }
+            Job::Deliver(item) => {
+                let count = self.put(Origin::Own, item.clone());
+                Outcome::Delivered(item, Ok(Written { count }))
+            }
+        }
+    }
+}
+
+struct FakeMac(Shared);
+
+impl Mac for FakeMac {
+    fn count(&self) -> isize {
+        self.0.borrow().count
+    }
+    fn access(&self) -> Access {
+        self.0.borrow().access
+    }
+    fn gates(&self) -> GateStatus {
+        let world = self.0.borrow();
+        GateStatus {
+            sharing: Sharing::Enabled,
+            incoming: world.gates.incoming,
+            outgoing: world.gates.outgoing,
+        }
+    }
+    fn set_gate(&self, direction: Direction, gate: Gate) -> Result<(), Error> {
+        let mut world = self.0.borrow_mut();
+        if world.gate_fails {
+            return Err(Error::GateNotConfirmed {
+                direction: gate_of(direction),
+                wanted: gate,
+            });
+        }
+        *slot(&mut world.gates, direction) = gate;
+        Ok(())
+    }
+    fn reset_gate(&self, direction: Direction) -> Result<(), Error> {
+        let mut world = self.0.borrow_mut();
+        let found = *world.found.get(direction);
+        *slot(&mut world.gates, direction) = found;
+        Ok(())
+    }
+    fn start(&self, job: Job) {
+        self.0.borrow_mut().begin(job);
+    }
+}
+
+struct FakeScreen(Shared);
+
+impl Screen for FakeScreen {
+    fn show(&mut self, status: Status, settings: Settings) {
+        let mut world = self.0.borrow_mut();
+        world.status = Some(status);
+        world.settings = settings;
+    }
+    fn prompt(&mut self, prompt: Prompt) {
+        let mut world = self.0.borrow_mut();
+        world.open_prompts.insert(prompt.id);
+        world.prompts.push(prompt);
+    }
+    fn close_prompt(&mut self, id: ItemId) {
+        self.0.borrow_mut().open_prompts.remove(&id);
+    }
+    fn finished(&mut self) {
+        self.0.borrow_mut().finished = true;
+    }
+}
+
+struct Test {
+    world: Shared,
+    controller: Option<Controller<FakeMac, FakeScreen>>,
+    folder: tempfile::TempDir,
+}
+
+impl Test {
+    fn new(incoming: &str, outgoing: &str) -> Self {
+        Self::with(&format!(
+            "incoming = \"{incoming}\"\noutgoing = \"{outgoing}\"\ndelay_seconds = 10\nask_timeout_seconds = 30\n"
+        ))
+    }
+
+    fn with(config: &str) -> Self {
+        let mut test = Self {
+            world: World::new(),
+            controller: None,
+            folder: tempfile::tempdir().unwrap(),
+        };
+        std::fs::write(test.paths().config(), config).unwrap();
+        test.launch();
+        // The controller looks at the clipboard first.
+        test.run(3000);
+        test
+    }
+
+    fn paths(&self) -> Paths {
+        Paths::in_folder(self.folder.path())
+    }
+
+    fn now(&self) -> Now {
+        let ms = self.world.borrow().ms;
+        Now {
+            wall: Wall(1_700_000_000_000 + ms),
+            mono: Mono(ms),
+        }
+    }
+
+    fn launch(&mut self) {
+        let (mac, screen) = (FakeMac(self.world.clone()), FakeScreen(self.world.clone()));
+        let now = self.now();
+        self.controller = Some(Controller::start(
+            mac,
+            screen,
+            self.paths(),
+            false,
+            now,
+            BOOT,
+        ));
+    }
+
+    /// The process dies. Nothing gets a chance to tidy up.
+    fn kill(&mut self) {
+        self.controller = None;
+        let mut world = self.world.borrow_mut();
+        world.busy = None;
+        world.news.clear();
+        world.reported = 0;
+        // Our writes are unknown to the next process.
+        if world.origin == Origin::Own {
+            world.origin = Origin::Local;
+        }
+    }
+
+    fn send(&mut self, message: Message) {
+        let now = self.now();
+        if let Some(controller) = &mut self.controller {
+            controller.handle(now, Some(message));
+        }
+    }
+
+    fn run(&mut self, ms: u64) {
+        for _ in 0..ms / STEP {
+            self.world.borrow_mut().step();
+            loop {
+                let news = self.world.borrow_mut().news.pop_front();
+                let Some(news) = news else { break };
+                self.send(news);
+            }
+            let now = self.now();
+            if let Some(controller) = &mut self.controller
+                && controller.next_call() <= now.mono
+            {
+                controller.handle(now, None);
+            }
+        }
+    }
+
+    fn sleep(&mut self, ms: u64) {
+        self.world.borrow_mut().ms += ms;
+        self.send(Message::ClockChanged);
+    }
+
+    fn copy(&self, name: &str) {
+        self.world.borrow_mut().put(Origin::Local, text(name));
+    }
+
+    fn copy_content(&self, content: Snapshot) {
+        self.world.borrow_mut().put(Origin::Local, content);
+    }
+
+    /// A copy on the phone. It arrives only through an open gate.
+    fn phone_copies(&self, name: &str) {
+        self.phone_sends(marked(name, REMOTE));
+    }
+
+    fn phone_sends(&self, content: Snapshot) {
+        let mut world = self.world.borrow_mut();
+        if world.gates.incoming == Gate::Open {
+            world.put(Origin::Remote, content);
+        }
+    }
+
+    fn command(&mut self, command: Command) -> Result<String, String> {
+        let (sender, receiver) = mpsc::channel();
+        let reply: Reply = Box::new(move |result| sender.send(result).unwrap());
+        self.send(Message::Command(command, reply));
+        receiver.try_recv().expect("an answer at once")
+    }
+
+    fn edit(&mut self, edit: Edit) -> Result<String, String> {
+        let (sender, receiver) = mpsc::channel();
+        let reply: Reply = Box::new(move |result| sender.send(result).unwrap());
+        self.send(Message::Edit(edit, reply));
+        receiver.try_recv().expect("an answer at once")
+    }
+
+    fn write_config(&self, text: &str) {
+        std::fs::write(self.paths().config(), text).unwrap();
+    }
+
+    fn last_prompt(&self) -> Prompt {
+        let world = self.world.borrow();
+        world.prompts.last().expect("a prompt").clone()
+    }
+
+    fn on_mac(&self) -> String {
+        let world = self.world.borrow();
+        world.content.text().unwrap_or_default().to_owned()
+    }
+
+    fn seen(&self, name: &str) -> bool {
+        self.world.borrow().seen.contains(name)
+    }
+
+    fn on_phone(&self, name: &str) -> bool {
+        self.world.borrow().on_phone.contains(name)
+    }
+
+    fn gates(&self) -> (Gate, Gate) {
+        let world = self.world.borrow();
+        (world.gates.incoming, world.gates.outgoing)
+    }
+
+    fn status(&self) -> Status {
+        self.world.borrow().status.clone().expect("shown")
+    }
+
+    fn wait_of(&self, direction: Direction) -> Option<Wait> {
+        let status = self.status();
+        status.side(direction).waiting.as_ref().map(|w| w.wait)
+    }
+
+    fn crossed(&self, direction: Direction, name: &str) -> bool {
+        match direction {
+            Direction::Incoming => self.on_mac() == name,
+            Direction::Outgoing => {
+                let phone = self.on_phone(name);
+                assert_eq!(phone, self.seen(name), "seen by the daemon but lost");
+                phone
+            }
+        }
+    }
+
+    fn copies(&self, direction: Direction, name: &str) {
+        match direction {
+            Direction::Incoming => self.phone_copies(name),
+            Direction::Outgoing => self.copy(name),
+        }
+    }
+}
+
+fn with_policy(direction: Direction, policy: Policy) -> Test {
+    match direction {
+        Direction::Incoming => Test::new(policy.as_str(), "never"),
+        Direction::Outgoing => Test::new("never", policy.as_str()),
+    }
+}
+
+// ---- Every policy in both directions ----
+
+#[test]
+fn without_an_answer_only_always_and_delay_cross() {
+    for direction in Direction::ALL {
+        for policy in POLICIES {
+            let mut test = with_policy(direction, policy);
+            test.copies(direction, "a");
+            test.run(9_000);
+            let at_9 = test.crossed(direction, "a");
+            assert_eq!(at_9, policy == Policy::Always, "{direction:?} {policy:?}");
+            test.run(40_000);
+            let at_end = test.crossed(direction, "a");
+            let expected = matches!(policy, Policy::Always | Policy::Delay);
+            assert_eq!(at_end, expected, "{direction:?} {policy:?}");
+            assert_eq!(test.gates().1, Gate::Closed);
+        }
+    }
+}
+
+#[test]
+fn a_yes_lets_only_ask_cross_and_a_command_only_manual() {
+    for direction in Direction::ALL {
+        let mut test = with_policy(direction, Policy::Ask);
+        test.copies(direction, "a");
+        test.run(1_000);
+        assert_eq!(test.wait_of(direction), Some(Wait::Answer));
+        let prompt = test.last_prompt();
+        assert_eq!(prompt.direction, direction);
+        assert_eq!(prompt.kind, Some(Kind::Text));
+        assert!(prompt.size.is_some(), "the size arrives in the prompt");
+        let release = match direction {
+            Direction::Incoming => Command::Accept,
+            Direction::Outgoing => Command::Share,
+        };
+        assert!(test.command(release).is_err(), "a command is no answer");
+        test.send(Message::Allow(prompt.id));
+        test.run(5_000);
+        assert!(test.crossed(direction, "a"), "{direction:?}");
+        assert!(test.world.borrow().open_prompts.is_empty());
+
+        let mut test = with_policy(direction, Policy::Manual);
+        test.copies(direction, "a");
+        test.run(1_000);
+        assert_eq!(test.wait_of(direction), Some(Wait::Command));
+        test.command(release).unwrap();
+        test.run(5_000);
+        assert!(test.crossed(direction, "a"), "{direction:?}");
+        assert!(test.command(release).is_err(), "nothing waits any more");
+    }
+}
+
+#[test]
+fn a_cancelled_copy_never_crosses() {
+    for direction in Direction::ALL {
+        for policy in [Policy::Ask, Policy::Delay, Policy::Manual] {
+            let mut test = with_policy(direction, policy);
+            test.copies(direction, "a");
+            test.run(2_000);
+            test.command(Command::Cancel { direction: None }).unwrap();
+            assert!(test.command(Command::Cancel { direction: None }).is_err());
+            test.run(40_000);
+            assert!(!test.crossed(direction, "a"), "{direction:?} {policy:?}");
+        }
+    }
+    // An allowed copy waits a moment for the daemon, and can still be stopped.
+    let mut test = Test::new("never", "always");
+    test.copy("a");
+    test.run(700);
+    assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Transfer));
+    test.command(Command::Cancel { direction: None }).unwrap();
+    test.run(5_000);
+    assert!(!test.seen("a"));
+}
+
+#[test]
+fn a_prompt_that_nobody_answers_blocks_and_a_late_yes_does_nothing() {
+    for direction in Direction::ALL {
+        let mut test = with_policy(direction, Policy::Ask);
+        test.copies(direction, "a");
+        test.run(1_000);
+        let prompt = test.last_prompt();
+        test.run(31_000);
+        assert!(test.world.borrow().open_prompts.is_empty());
+        test.send(Message::Allow(prompt.id));
+        test.run(5_000);
+        assert!(!test.crossed(direction, "a"));
+        assert!(test.status().notice.unwrap().contains("Nobody answered"));
+    }
+}
+
+// ---- Leaks in the outgoing direction ----
+
+#[test]
+fn a_password_stays_back_even_with_always() {
+    let mut test = Test::new("always", "always");
+    test.copy_content(marked("secret", CONCEALED));
+    test.run(10_000);
+    assert!(!test.seen("secret"));
+    test.copy("next");
+    test.run(5_000);
+    assert!(test.crossed(Direction::Outgoing, "next"));
+    assert!(!test.seen("secret"));
+}
+
+#[test]
+fn quitting_right_after_a_blocked_copy_does_not_leak_it() {
+    for message in [0, 1, 2] {
+        let mut test = Test::new("always", "never");
+        test.copy("private");
+        test.run(50);
+        let (sender, answer) = mpsc::channel();
+        match message {
+            0 => test.send(Message::Quit),
+            1 => drop(test.command(Command::Pause)),
+            _ => test.send(Message::Command(
+                Command::Reset,
+                Box::new(move |result| sender.send(result).unwrap()),
+            )),
+        }
+        test.run(1_000);
+        assert_eq!(test.gates().1, Gate::Closed, "too soon");
+        // Another one while it waits.
+        test.copy("private 2");
+        test.run(10_000);
+        assert_eq!(test.gates(), (Gate::Open, Gate::Open), "put back");
+        assert_eq!(test.world.borrow().finished, message == 0);
+        if message == 2 {
+            assert!(answer.try_recv().unwrap().is_ok());
+        }
+        assert!(!test.seen("private"), "leaked by {message}");
+        assert!(!test.seen("private 2"), "leaked by {message}");
+    }
+}
+
+#[test]
+fn quitting_puts_a_closed_gate_back_as_closed() {
+    let mut test = Test::new("always", "never");
+    test.world.borrow_mut().found.outgoing = Gate::Closed;
+    test.send(Message::Quit);
+    test.run(10_000);
+    assert!(test.world.borrow().finished);
+    assert_eq!(test.gates(), (Gate::Open, Gate::Closed));
+}
+
+#[test]
+fn a_waiting_copy_is_dropped_by_a_pause_and_everything_returns_on_resume() {
+    let mut test = Test::new("ask", "ask");
+    test.phone_copies("in");
+    test.run(1_000);
+    test.copy("out");
+    test.run(1_000);
+    let prompts = test.world.borrow().open_prompts.len();
+    assert_eq!(prompts, 2);
+    test.command(Command::Pause).unwrap();
+    assert_eq!(test.status().state, State::Pausing);
+    test.run(5_000);
+    assert_eq!(test.status().state, State::Paused);
+    assert!(test.world.borrow().open_prompts.is_empty());
+    assert!(!test.seen("out"));
+    assert_ne!(test.on_mac(), "in");
+
+    test.command(Command::Resume).unwrap();
+    assert_eq!(test.gates().1, Gate::Closed, "closed at once");
+    test.run(1_000);
+    // As if the content was just copied.
+    assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Answer));
+    assert!(!test.seen("out"));
+}
+
+#[test]
+fn a_pause_stops_a_copy_that_is_about_to_cross() {
+    let mut test = Test::new("always", "always");
+    test.copy("private");
+    test.run(700);
+    assert!(!test.seen("private"), "too early for a share");
+    test.command(Command::Pause).unwrap();
+    test.run(10_000);
+    assert_eq!(test.status().state, State::Paused);
+    assert!(!test.seen("private"));
+}
+
+#[test]
+fn what_it_wrote_itself_is_never_a_new_copy() {
+    let mut test = Test::new("always", "ask");
+    test.copy("mine");
+    test.run(1_000);
+    let id = test.last_prompt().id;
+    test.send(Message::Allow(id));
+    test.run(5_000);
+    assert!(test.crossed(Direction::Outgoing, "mine"));
+    assert_eq!(test.world.borrow().origin, Origin::Own);
+    // It looks at the clipboard again after a pause.
+    test.command(Command::Pause).unwrap();
+    test.run(5_000);
+    test.command(Command::Resume).unwrap();
+    test.run(5_000);
+    assert_eq!(test.last_prompt().id, id, "no new question");
+}
+
+#[test]
+fn resuming_while_it_still_pauses_keeps_the_gate_closed() {
+    let mut test = Test::new("always", "never");
+    test.copy("private");
+    test.run(200);
+    test.command(Command::Pause).unwrap();
+    test.run(500);
+    test.command(Command::Resume).unwrap();
+    test.run(10_000);
+    assert_eq!(test.gates().1, Gate::Closed);
+    assert!(!test.seen("private"));
+}
+
+#[test]
+fn a_kill_during_a_share_is_repaired_at_the_next_start() {
+    let mut test = Test::new("always", "manual");
+    test.copy("allowed");
+    test.run(2_000);
+    test.command(Command::Share).unwrap();
+    while test.gates().1 == Gate::Closed {
+        test.run(STEP);
+    }
+    test.kill();
+    test.run(3_000);
+    assert_eq!(test.gates().1, Gate::Open, "the kill left it open");
+    test.launch();
+    assert_eq!(test.gates().1, Gate::Closed, "the first thing it does");
+    test.copy("private");
+    test.run(10_000);
+    assert!(!test.seen("private"));
+    test.send(Message::Quit);
+    test.run(10_000);
+    assert_eq!(
+        test.gates(),
+        (Gate::Open, Gate::Open),
+        "as before PasteGate"
+    );
+    assert!(!test.seen("private"));
+}
+
+#[test]
+fn a_copy_made_during_a_share_is_decided_on_its_own() {
+    let mut test = Test::new("always", "manual");
+    test.copy("allowed");
+    test.run(2_000);
+    test.command(Command::Share).unwrap();
+    while test.gates().1 == Gate::Closed {
+        test.run(STEP);
+    }
+    test.run(100);
+    test.copy("private");
+    test.run(5_000);
+    // The daemon could see it for a moment. That is a known limit. But it was
+    // taken back, and it waits for its own permission.
+    assert_eq!(test.on_mac(), "private");
+    assert_eq!(test.world.borrow().origin, Origin::Own, "written again");
+    assert_eq!(test.gates().1, Gate::Closed);
+    assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Command));
+}
+
+#[test]
+fn a_share_never_opens_the_gate_over_a_newer_copy() {
+    // The new copy comes at every moment around the start of the share.
+    for delay in (1_300..1_800).step_by(30) {
+        let mut test = Test::with(
+            "incoming = \"always\"\noutgoing = \"always\"\n[[rules]]\ndirection = \"outgoing\"\npattern = \"private\"\npolicy = \"never\"\n",
+        );
+        test.copy("allowed");
+        test.run(delay);
+        if test.gates().1 == Gate::Open || test.seen("allowed") {
+            continue;
+        }
+        test.copy("private");
+        test.run(10_000);
+        assert!(!test.seen("private"), "after {delay} ms");
+        assert_eq!(test.on_mac(), "private", "after {delay} ms");
+    }
+}
+
+#[test]
+fn a_mark_that_comes_after_the_decision_stops_the_share() {
+    let mut test = Test::new("always", "always");
+    test.copy("secret");
+    test.run(1_000);
+    test.world.borrow_mut().content = marked("secret", CONCEALED);
+    test.run(10_000);
+    assert!(!test.seen("secret"));
+    assert_eq!(test.wait_of(Direction::Outgoing), None);
+    let notice = test.status().notice.expect("says why");
+    assert!(notice.contains("marked it as secret"), "{notice}");
+}
+
+#[test]
+fn copies_that_follow_each_other_reach_the_phone() {
+    let mut test = Test::new("never", "always");
+    test.copy("one");
+    test.run(300);
+    test.copy("two");
+    test.run(5_000);
+    assert!(!test.seen("one"), "replaced before it was shared");
+    assert!(test.crossed(Direction::Outgoing, "two"));
+}
+
+#[test]
+fn a_gate_that_somebody_else_opens_is_closed_again() {
+    let mut test = Test::new("always", "never");
+    test.world.borrow_mut().gates.outgoing = Gate::Open;
+    test.run(1_100);
+    assert_eq!(test.gates().1, Gate::Closed);
+    test.world.borrow_mut().gate_fails = true;
+    test.world.borrow_mut().gates.outgoing = Gate::Open;
+    test.run(1_100);
+    assert_eq!(test.status().problems.len(), 1);
+    test.world.borrow_mut().gate_fails = false;
+    test.run(1_100);
+    assert!(test.status().problems.is_empty());
+    assert_eq!(test.gates().1, Gate::Closed);
+}
+
+// ---- The incoming direction ----
+
+#[test]
+fn a_held_copy_leaves_the_clipboard_and_the_earlier_one_is_not_offered() {
+    let mut test = Test::new("ask", "always");
+    test.copy("mine");
+    test.run(5_000);
+    test.world.borrow_mut().seen.clear();
+    test.phone_copies("incoming");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "mine");
+    test.run(5_000);
+    assert!(!test.seen("mine"), "offered a second time");
+    test.send(Message::Allow(test.last_prompt().id));
+    test.run(5_000);
+    assert_eq!(test.on_mac(), "incoming");
+    assert!(!test.seen("incoming"), "sent back to the phone");
+    let world = test.world.borrow();
+    let ids: BTreeSet<ItemId> = world.prompts.iter().map(|prompt| prompt.id).collect();
+    assert_eq!(ids.len(), 1, "own writes are no copies");
+}
+
+#[test]
+fn an_answer_about_my_copy_counts_after_an_incoming_one_came_and_went() {
+    let mut test = Test::new("ask", "ask");
+    test.copy("mine");
+    test.run(1_000);
+    let mine = test.last_prompt();
+    test.phone_copies("incoming");
+    test.run(1_000);
+    test.send(Message::Allow(mine.id));
+    test.run(5_000);
+    assert!(test.crossed(Direction::Outgoing, "mine"));
+    test.send(Message::Allow(test.last_prompt().id));
+    test.run(5_000);
+    assert_eq!(test.on_mac(), "incoming");
+}
+
+#[test]
+fn an_incoming_copy_that_stays_ends_the_wait_of_mine() {
+    let mut test = Test::new("always", "ask");
+    test.copy("mine");
+    test.run(1_000);
+    let mine = test.last_prompt();
+    test.phone_copies("incoming");
+    test.run(1_000);
+    assert!(test.world.borrow().open_prompts.is_empty());
+    test.send(Message::Allow(mine.id));
+    test.run(5_000);
+    assert_eq!(test.on_mac(), "incoming");
+    assert!(!test.seen("mine") && !test.seen("incoming"));
+}
+
+#[test]
+fn a_blocked_incoming_copy_is_removed_and_never_downloaded() {
+    let mut test = Test::with(
+        "incoming = \"always\"\noutgoing = \"never\"\n[[rules]]\ndirection = \"incoming\"\nkind = \"text\"\npolicy = \"never\"\n",
+    );
+    test.copy("mine");
+    test.run(1_000);
+    test.phone_copies("incoming");
+    test.run(300);
+    assert_eq!(test.on_mac(), "mine");
+    assert_eq!(test.world.borrow().downloads, 0);
+}
+
+#[test]
+fn with_from_iphone_only_nothing_is_ever_read() {
+    let mut test = Test::new("always", "never");
+    test.world.borrow_mut().access = Access::Denied;
+    test.copy("mine");
+    test.run(2_000);
+    test.phone_copies("incoming");
+    test.run(5_000);
+    assert_eq!(test.on_mac(), "incoming");
+    assert!(test.status().problems.is_empty());
+    assert_eq!(test.status().notice, None);
+    test.command(Command::Set {
+        direction: Direction::Outgoing,
+        policy: Policy::Ask,
+    })
+    .unwrap();
+    test.run(1_100);
+    assert!(test.status().problems[0].contains("may not read"));
+}
+
+#[test]
+fn a_new_copy_of_mine_ends_an_incoming_delay_but_not_a_prompt() {
+    let mut test = Test::new("delay", "never");
+    test.phone_copies("incoming");
+    test.run(2_000);
+    test.copy("mine");
+    test.run(20_000);
+    assert_eq!(test.on_mac(), "mine");
+
+    let mut test = Test::new("ask", "never");
+    test.phone_copies("incoming");
+    test.run(2_000);
+    test.copy("mine");
+    test.run(2_000);
+    test.send(Message::Allow(test.last_prompt().id));
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "incoming");
+}
+
+#[test]
+fn a_slow_download_blocks_nothing_and_can_be_cancelled() {
+    let mut test = Test::new("ask", "never");
+    test.copy("mine");
+    test.run(1_000);
+    test.world.borrow_mut().download = 20_000;
+    test.phone_copies("incoming");
+    test.run(5_000);
+    assert!(test.wait_of(Direction::Incoming).is_some());
+    test.command(Command::Cancel { direction: None }).unwrap();
+    test.run(30_000);
+    assert_eq!(test.on_mac(), "mine");
+
+    // A yes during the download counts when it ends.
+    test.phone_copies("incoming 2");
+    test.run(1_000);
+    test.send(Message::Allow(test.last_prompt().id));
+    assert_eq!(test.wait_of(Direction::Incoming), Some(Wait::Transfer));
+    test.run(30_000);
+    assert_eq!(test.on_mac(), "incoming 2");
+    assert_eq!(test.wait_of(Direction::Incoming), None);
+}
+
+#[test]
+fn a_download_that_hangs_ends_with_the_earlier_clipboard() {
+    let mut test = Test::new("ask", "manual");
+    test.copy("mine");
+    test.run(1_000);
+    test.world.borrow_mut().download = 40_000;
+    test.phone_copies("incoming");
+    test.run(36_000);
+    assert!(test.world.borrow().open_prompts.is_empty());
+    assert_eq!(test.on_mac(), "incoming", "macOS allows nothing else");
+    test.run(10_000);
+    assert_eq!(test.on_mac(), "mine");
+    // It is the same copy as before, so the command still works.
+    test.command(Command::Share).unwrap();
+    test.run(5_000);
+    assert!(test.crossed(Direction::Outgoing, "mine"));
+}
+
+#[test]
+fn quitting_during_a_download_waits_until_the_item_is_gone() {
+    let mut test = Test::new("ask", "never");
+    test.copy("mine");
+    test.run(1_000);
+    test.world.borrow_mut().download = 10_000;
+    test.phone_copies("incoming");
+    test.run(1_000);
+    test.send(Message::Quit);
+    test.run(5_000);
+    assert!(!test.world.borrow().finished);
+    test.run(15_000);
+    assert!(test.world.borrow().finished);
+    assert_eq!(test.on_mac(), "mine");
+    assert!(!test.seen("mine"));
+}
+
+// ---- Time ----
+
+#[test]
+fn sleep_counts_for_prompts_and_windows() {
+    let mut test = Test::new("never", "ask");
+    test.copy("a");
+    test.run(1_000);
+    let prompt = test.last_prompt();
+    test.sleep(60_000);
+    test.send(Message::Allow(prompt.id));
+    test.run(5_000);
+    assert!(!test.seen("a"));
+
+    test.command(Command::Open {
+        direction: None,
+        minutes: 5,
+    })
+    .unwrap();
+    assert_eq!(test.gates().0, Gate::Open);
+    test.sleep(6 * 60_000);
+    assert_eq!(
+        test.gates().0,
+        Gate::Closed,
+        "closed at once after the sleep"
+    );
+    test.copy("b");
+    test.run(5_000);
+    assert!(!test.seen("b"));
+}
+
+#[test]
+fn a_window_opens_both_gates_for_its_time_only() {
+    let mut test = Test::new("never", "never");
+    assert_eq!(test.gates(), (Gate::Closed, Gate::Closed));
+    test.copy("before");
+    test.run(1_000);
+    test.command(Command::Open {
+        direction: None,
+        minutes: 1,
+    })
+    .unwrap();
+    test.run(5_000);
+    assert!(!test.seen("before"), "it covers only new copies");
+    test.copy("inside");
+    test.run(5_000);
+    assert!(test.crossed(Direction::Outgoing, "inside"));
+    test.phone_copies("incoming");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "incoming");
+
+    // It goes on after a restart, and ends at its original time.
+    test.kill();
+    test.launch();
+    assert!(test.status().outgoing.window_ends_ms.is_some());
+    test.run(50_000);
+    assert_eq!(test.gates(), (Gate::Closed, Gate::Closed));
+    test.copy("after");
+    test.run(5_000);
+    assert!(!test.seen("after"));
+    test.phone_copies("late");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "after");
+}
+
+// ---- The configuration ----
+
+#[test]
+fn a_config_edit_never_releases_a_waiting_copy() {
+    for direction in Direction::ALL {
+        let mut test = with_policy(direction, Policy::Manual);
+        test.copies(direction, "a");
+        test.run(1_000);
+        // Somebody edits the file by hand.
+        test.write_config("incoming = \"always\"\noutgoing = \"always\"\n");
+        test.run(10_000);
+        assert!(!test.crossed(direction, "a"), "{direction:?}");
+        assert!(test.status().notice.unwrap().contains("Copy it again"));
+        test.copies(direction, "b");
+        test.run(5_000);
+        assert!(test.crossed(direction, "b"), "{direction:?}");
+    }
+}
+
+#[test]
+fn a_config_edit_stops_a_copy_that_is_about_to_cross() {
+    let mut test = Test::new("never", "always");
+    test.copy("a");
+    test.run(700);
+    test.edit(Edit::Default(Direction::Outgoing, Policy::Never))
+        .unwrap();
+    test.run(5_000);
+    assert!(!test.seen("a"));
+}
+
+#[test]
+fn an_invalid_file_keeps_the_last_valid_settings_and_shows_the_line() {
+    let mut test = Test::new("always", "never");
+    test.write_config("incoming = \"always\"\noutgoing = \"sometimes\"\n");
+    test.run(1_500);
+    let settings = test.world.borrow().settings.clone();
+    assert!(settings.error.unwrap().contains("line 2"));
+    assert!(settings.valid.is_some());
+    assert!(test.status().problems[0].contains("line 2"));
+    assert_eq!(test.gates(), (Gate::Open, Gate::Closed));
+    test.copy("a");
+    test.run(5_000);
+    assert!(!test.seen("a"));
+    test.write_config("incoming = \"never\"\noutgoing = \"never\"\n");
+    test.run(1_500);
+    assert!(test.status().problems.is_empty());
+    assert_eq!(test.gates(), (Gate::Closed, Gate::Closed));
+}
+
+#[test]
+fn without_any_valid_file_both_gates_are_closed() {
+    let mut test = Test::with("incoming = 1\n");
+    assert_eq!(test.gates(), (Gate::Closed, Gate::Closed));
+    let open = Command::Open {
+        direction: None,
+        minutes: 5,
+    };
+    assert!(test.command(open).is_err());
+    test.copy("a");
+    test.run(5_000);
+    assert!(!test.seen("a"));
+    assert_eq!(test.gates(), (Gate::Closed, Gate::Closed));
+}
+
+#[test]
+fn a_rule_about_the_app_or_the_text_decides() {
+    let mut test = Test::with(
+        "incoming = \"never\"\noutgoing = \"always\"\n[[rules]]\ndirection = \"outgoing\"\napp = \"com.example.bank\"\npolicy = \"never\"\n[[rules]]\ndirection = \"outgoing\"\npattern = '^\\d{6}$'\npolicy = \"never\"\n",
+    );
+    test.world.borrow_mut().app = Some("com.example.bank");
+    test.copy("a");
+    test.run(5_000);
+    test.world.borrow_mut().app = Some("com.example.editor");
+    test.copy("123456");
+    test.run(5_000);
+    test.copy("b");
+    test.run(5_000);
+    assert!(!test.seen("a") && !test.seen("123456"));
+    assert!(test.crossed(Direction::Outgoing, "b"));
+
+    // When nobody knows the app, the rule could apply. So nothing crosses.
+    test.world.borrow_mut().app = None;
+    test.copy("c");
+    test.run(5_000);
+    assert!(!test.seen("c"));
+    assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Fact));
+}
+
+#[test]
+fn the_state_never_holds_the_content_or_the_app() {
+    let mut test = Test::new("ask", "ask");
+    test.world.borrow_mut().app = Some("com.example.secret-app");
+    test.copy("content-1");
+    test.run(1_000);
+    let id = test.last_prompt().id;
+    let shown = format!("{:?} {:?}", test.status(), test.last_prompt());
+    assert!(!shown.contains("content-1") && !shown.contains("secret-app"));
+    // Only the preview has it.
+    let (sender, receiver) = mpsc::channel();
+    let reply: PreviewReply = Box::new(move |content| sender.send(content).unwrap());
+    test.send(Message::Preview(id, reply));
+    let preview = receiver.try_recv().unwrap().unwrap();
+    assert_eq!(preview.text(), Some("content-1"));
+}

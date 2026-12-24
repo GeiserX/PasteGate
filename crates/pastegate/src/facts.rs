@@ -19,7 +19,10 @@ pub fn of_change(change: &Change) -> Item {
         kind: Some(kind(change.kind)),
         size: None,
         text: None,
-        app: change.source_app.as_ref().map(|app| AppId::new(app.as_str())),
+        app: change
+            .source_app
+            .as_ref()
+            .map(|app| AppId::new(app.as_str())),
     }
 }
 
