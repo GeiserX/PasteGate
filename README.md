@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/banner.svg" alt="PasteGate: a rule for every copy, each way" width="100%">
+</p>
+
 <h1 align="center">PasteGate</h1>
 
 <p align="center">
