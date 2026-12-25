@@ -15,7 +15,7 @@ Apple's Universal Clipboard is all or nothing: while it is on, what you copy on 
   <img src="docs/images/settings.png" alt="PasteGate settings: a policy for each direction and a list of rules" width="640">
 </p>
 
-> **Status: in development.** There is no release yet, so you build the app yourself. We measured it between two Macs with macOS 26. An iPhone as the other device is not tested yet.
+> **Status: first release.** We measured it between two Macs with macOS 26. An iPhone as the other device is not tested yet.
 
 ## Features
 
@@ -29,17 +29,28 @@ Apple's Universal Clipboard is all or nothing: while it is on, what you copy on 
 
 ## Quick start
 
-You need macOS 13 or later, the Xcode command line tools and Rust 1.89 or later from [rustup](https://rustup.rs).
+You need macOS 13 or later, on Apple silicon or Intel.
+
+```bash
+brew install --cask geiserx/pastegate/pastegate
+open -a PasteGate
+```
+
+Without Homebrew, download the zip from the [latest release](https://github.com/GeiserX/PasteGate/releases/latest) and move `PasteGate.app` to your Applications folder. The app is signed with a Developer ID and notarized by Apple.
+
+An icon appears in the menu bar. PasteGate starts with *From iPhone only*: copies from your other devices arrive, and copies from this Mac stay here. When you quit, macOS gets its own settings back.
+
+Homebrew also installs the `pastegate` command. With the zip, the command is inside the app: `/Applications/PasteGate.app/Contents/MacOS/pastegate`.
+
+### Build it yourself
+
+You need the Xcode command line tools and Rust 1.89 or later from [rustup](https://rustup.rs).
 
 ```bash
 git clone https://github.com/GeiserX/PasteGate.git && cd PasteGate
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 scripts/build-app.sh && open target/app/PasteGate.app
 ```
-
-An icon appears in the menu bar. PasteGate starts with *From iPhone only*: copies from your other devices arrive, and copies from this Mac stay here. When you quit, macOS gets its own settings back.
-
-The `pastegate` command is inside the app. To call it by name in this terminal, run `alias pastegate="$PWD/target/app/PasteGate.app/Contents/MacOS/pastegate"`.
 
 ## Good to know
 
@@ -54,6 +65,7 @@ The full list is in [What PasteGate cannot prevent](docs/DESIGN.md#what-pastegat
 
 - [Design](docs/DESIGN.md): policies, rules, the configuration file, how macOS enforces it, and every known limit
 - [Security policy](SECURITY.md): how to report a problem in private
+- [Changelog](CHANGELOG.md): what each release changed
 
 ## Useful tools & discounts
 

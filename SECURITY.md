@@ -12,4 +12,4 @@ A copy that crosses against your rules is a security problem, unless [What Paste
 
 ## Supported versions
 
-Only the latest release receives security fixes. Until the first release, fixes go to the `main` branch.
+Only the latest release receives security fixes.

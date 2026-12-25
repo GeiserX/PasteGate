@@ -10,6 +10,8 @@ request when the behaviour changes.
 - `crates/pastegate-macos`: the clipboard and the two gates of Universal Clipboard.
 - `crates/pastegate`: the menu bar app and the `pastegate` command, in one binary.
 - `scripts/build-app.sh`: builds `PasteGate.app` for Apple silicon and Intel, signed ad hoc.
+- `.github/workflows/release.yml`: a `v*` tag builds the app, signs it with the Developer ID, has Apple notarize it and
+  publishes the release. The notes come from the `CHANGELOG.md` entry of that version, so write the entry before the tag.
 - `scripts/render-images.sh`: renders the app icon and the social preview from `docs/images/icon.svg` and `banner.svg`.
 
 ## Build and test
