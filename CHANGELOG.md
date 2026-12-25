@@ -20,8 +20,8 @@ Apple's Universal Clipboard is all or nothing. I wanted to paste from my iPhone 
 
 - Each direction has its own policy: always, never, ask, after a delay, or only by hand. PasteGate starts with incoming copies allowed and outgoing copies blocked.
 - Rules can match the app that a copy leaves from, the kind of content, the size or a text pattern. The first match decides.
-- A timed window opens a direction for some minutes and then closes it again.
-- Content that a password manager marks as concealed is not shared, unless you switch that protection off.
+- A timed window opens a direction for some minutes. Then the earlier policy applies again.
+- Content that a password manager marks as concealed is not shared, unless you switch that protection off. There is one short gap: while PasteGate shares another copy, a concealed copy made at that moment can cross too, and a device that read it keeps it.
 - The app lives in the menu bar. The `pastegate` command does the same from a terminal or a script, with `status --json`.
 - PasteGate makes no network connections, needs no account and keeps no clipboard history.
 

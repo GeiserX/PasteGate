@@ -92,6 +92,15 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # The Homebrew cask pins the checksum of the zip, and a second build has other bytes.
+      - name: Refuse to replace a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false ]; then
+            echo "::error::$GITHUB_REF_NAME is already published; ship the change as a new version"
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release

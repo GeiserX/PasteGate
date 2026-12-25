@@ -21,7 +21,7 @@ Apple's Universal Clipboard is all or nothing: while it is on, what you copy on 
 
 - A policy for each direction: always, never, ask, after a delay, or only by hand
 - Rules by app, kind of content, size or text pattern; the first match decides
-- Timed windows that open a direction for some minutes and then close it again
+- Timed windows that open a direction for some minutes, and then the earlier policy applies again
 - Content that a password manager marks as concealed is not shared, unless you switch that protection off (one short gap is under [Good to know](#good-to-know))
 - Presets such as *From iPhone only* and *Ask both ways*
 - A `pastegate` command for scripts, with `status --json`
@@ -40,7 +40,7 @@ Without Homebrew, download the zip from the [latest release](https://github.com/
 
 An icon appears in the menu bar. PasteGate starts with *From iPhone only*: copies from your other devices arrive, and copies from this Mac stay here. When you quit, macOS gets its own settings back.
 
-Homebrew also installs the `pastegate` command. With the zip, the command is inside the app: `/Applications/PasteGate.app/Contents/MacOS/pastegate`.
+Homebrew also installs the `pastegate` command. With the zip, the command is inside the app. To call it by name in this terminal, run `alias pastegate=/Applications/PasteGate.app/Contents/MacOS/pastegate`.
 
 ### Build it yourself
 
@@ -50,6 +50,7 @@ You need the Xcode command line tools and Rust 1.89 or later from [rustup](https
 git clone https://github.com/GeiserX/PasteGate.git && cd PasteGate
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 scripts/build-app.sh && open target/app/PasteGate.app
+alias pastegate="$PWD/target/app/PasteGate.app/Contents/MacOS/pastegate"
 ```
 
 ## Good to know
