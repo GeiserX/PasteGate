@@ -288,7 +288,7 @@ impl Ui {
             return panel.update(prompt);
         }
         self.last_tag += 1;
-        let panel = PromptPanel::new(self.mtm, &self.target, prompt, self.last_tag);
+        let mut panel = PromptPanel::new(self.mtm, &self.target, prompt, self.last_tag);
         let above = self.prompts.iter().map(PromptPanel::room).sum();
         panel.show(self.mtm, above);
         self.prompts.push(panel);
@@ -321,7 +321,7 @@ impl Ui {
         });
         if self.prompts.len() != before {
             let mut above = 0.0;
-            for panel in &self.prompts {
+            for panel in &mut self.prompts {
                 panel.put(self.mtm, above);
                 above += panel.room();
             }

@@ -221,10 +221,11 @@ impl Clipboard {
         }
     }
 
-    /// Puts a held item on the clipboard. It replaces what is there. While the
+    /// Puts a held item on the clipboard. It replaces only the copy `expected`,
+    /// so a newer one stays, and the answer is [`Error::Changed`]. While the
     /// outgoing gate is open, macOS may offer it to the other devices.
-    pub fn deliver(&self, item: &Snapshot) -> Result<Written> {
-        self.write(item)
+    pub fn deliver(&self, expected: isize, item: &Snapshot) -> Result<Written> {
+        self.write_over(Some(expected), item)
     }
 }
 
@@ -502,8 +503,23 @@ mod tests {
         assert_eq!(clipboard.current().origin, Origin::Own);
         let item = held.item.unwrap();
         assert_eq!(item, remote("incoming"));
-        clipboard.deliver(&item).unwrap();
+        clipboard.deliver(clipboard.count(), &item).unwrap();
         assert_eq!(content(&clipboard).as_deref(), Some("incoming"));
+    }
+
+    #[test]
+    fn a_delivery_never_replaces_a_copy_that_came_while_it_waited() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.write(&text("earlier")).unwrap();
+        clipboard.delay_writes(Duration::from_millis(300));
+        let expected = clipboard.count();
+        thread::scope(|scope| {
+            let delivery = scope.spawn(|| clipboard.deliver(expected, &remote("incoming")));
+            thread::sleep(Duration::from_millis(100));
+            clipboard.other_app().write(&text("newer")).unwrap();
+            assert_eq!(delivery.join().unwrap(), Err(Error::Changed));
+        });
+        assert_eq!(content(&clipboard).as_deref(), Some("newer"));
     }
 
     #[test]

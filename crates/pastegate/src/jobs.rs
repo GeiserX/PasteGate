@@ -42,6 +42,8 @@ pub enum Job {
     Deliver {
         /// The change count of its arrival.
         count: isize,
+        /// The change count that it may replace. A newer copy stays.
+        over: isize,
         /// The item.
         item: Snapshot,
     },
@@ -121,8 +123,8 @@ pub fn perform(job: Job, clipboard: &Clipboard, gates: &Gates) -> Outcome {
             }
         }
         Job::Share { count, marks } => share(clipboard, gates, count, marks, options),
-        Job::Deliver { count, item } => {
-            let written = clipboard.deliver(&item);
+        Job::Deliver { count, over, item } => {
+            let written = clipboard.deliver(over, &item);
             Outcome::Delivered {
                 count,
                 item,
@@ -300,8 +302,25 @@ mod tests {
             panic!("{done:?}");
         };
         assert_eq!(setup.text().as_deref(), Some("earlier"));
-        setup.run(Job::Deliver { count, item });
+        let over = setup.ours.count();
+        let deliver = Job::Deliver { count, over, item };
+        setup.run(deliver.clone());
         assert_eq!(setup.text().as_deref(), Some("incoming"));
+
+        // A copy that came after the approval stays.
+        setup.copy(&[(TEXT, "newer")]);
+        let done = setup.run(deliver);
+        assert!(
+            matches!(
+                done,
+                Outcome::Delivered {
+                    written: Err(Error::Changed),
+                    ..
+                }
+            ),
+            "{done:?}"
+        );
+        assert_eq!(setup.text().as_deref(), Some("newer"));
 
         let arrival = setup.copy(&[(TEXT, "never"), (REMOTE, "")]);
         let done = setup.run(Job::TakeOff {

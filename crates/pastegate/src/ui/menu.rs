@@ -161,6 +161,9 @@ pub fn policy_name(policy: Policy) -> &'static str {
 
 fn title(direction: Direction, side: &Side) -> String {
     let name = direction_name(direction);
+    if side.unprotected {
+        return format!("{name}: NOT protected");
+    }
     if let Some(ends) = side.window_ends_ms {
         return format!("{name}: Open for {} min more", minutes_left(ends));
     }
@@ -325,6 +328,19 @@ mod tests {
             let direction = Some(direction);
             assert!(has(&menu, Action::Do(Command::Cancel { direction, copy })));
         }
+    }
+
+    #[test]
+    fn a_direction_that_macos_keeps_open_never_looks_closed() {
+        let mut status = sample();
+        let shows = |status: &Status, title: &str| {
+            let titles = all_titles(&entries(status));
+            titles.iter().any(|have| have == title)
+        };
+        assert!(shows(&status, "From this Mac: Never"));
+        status.outgoing.unprotected = true;
+        assert!(shows(&status, "From this Mac: NOT protected"));
+        assert!(!shows(&status, "From this Mac: Never"));
     }
 
     #[test]

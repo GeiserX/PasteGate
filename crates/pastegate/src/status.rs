@@ -44,6 +44,9 @@ pub struct Side {
     pub window_ends_ms: Option<u64>,
     /// Whether the policy, a timed window or a rule can let a copy through.
     pub can_cross: bool,
+    /// PasteGate closed this direction, but macOS does not confirm it. Then
+    /// copies can cross whatever the policy says.
+    pub unprotected: bool,
     /// The copy that waits.
     pub waiting: Option<Waiting>,
 }

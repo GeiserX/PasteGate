@@ -203,6 +203,12 @@ policy = "manual"
                     let before = top(ui);
                     ui.close_prompt(first);
                     println!("the second prompt moved up: {}", top(ui) > before);
+                    // It was there for two seconds, but not at this place.
+                    let is_answerable = ui.prompts[0].is_answerable();
+                    println!("a click right after that counts: {is_answerable}");
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    let is_answerable = ui.prompts[0].is_answerable();
+                    println!("a click 0.6 s later counts: {is_answerable}");
                     ui.close_prompt(second);
                     let app = NSApplication::sharedApplication(mtm);
                     println!("app is active: {}", app.isActive());
@@ -403,12 +409,14 @@ policy = "manual"
                 policy: Some("always".to_owned()),
                 window_ends_ms: Some(clock::now().wall.0 + 9 * 60_000),
                 can_cross: true,
+                unprotected: false,
                 waiting: None,
             },
             outgoing: Side {
                 policy: Some("manual".to_owned()),
                 window_ends_ms: None,
                 can_cross: true,
+                unprotected: false,
                 waiting: Some(Waiting {
                     copy: 1,
                     wait: Wait::Command,

@@ -48,7 +48,10 @@ Limits
     moment before it is held, and until its download ends (30 seconds at most).
   - A copy made while another one is shared can reach the other devices.
     PasteGate takes it back at once. A share takes a third of a second, and up
-    to 3 seconds more when macOS is slow to accept it.
+    to 3 seconds more when macOS is slow to accept it. It takes longer when macOS
+    does not save the setting that ends it.
+  - If another setting of this Mac keeps the outgoing gate open, PasteGate cannot
+    close it. Then outgoing copies are not protected, and status and check say so.
   - If PasteGate is killed during a share, the outgoing gate stays open until the
     next start or reset.";
 
@@ -223,6 +226,9 @@ fn describe_side(side: &Side) -> String {
         .policy
         .clone()
         .unwrap_or_else(|| "closed, because there is no valid configuration".to_owned());
+    if side.unprotected {
+        text += ", but NOT protected: macOS does not confirm that it is closed";
+    }
     if let Some(ends) = side.window_ends_ms {
         text += &format!(", open for {} min more", minutes_left(ends));
     }
@@ -274,10 +280,16 @@ fn reset(paths: &Paths) -> ExitCode {
         Ok(None) => return fail("PasteGate is starting or quitting; try again"),
         Err(error) => return fail(error),
     };
-    let (gates, clipboard) = (Gates::new(), Clipboard::general());
+    reset_gates(&Gates::new(), &Clipboard::general())
+}
+
+/// The caller has the lock of the folder.
+fn reset_gates(gates: &Gates, clipboard: &Clipboard) -> ExitCode {
+    // Ctrl-C in the middle would leave one gate closed, or one setting half done.
+    block_signals();
     let mut code = ExitCode::SUCCESS;
     for direction in macos::Direction::ALL {
-        let done = match put_back(&gates, direction, &clipboard) {
+        let done = match put_back(gates, direction, clipboard) {
             Ok(ResetOutcome::NothingToDo) => "nothing to put back".to_owned(),
             Ok(ResetOutcome::Removed) => "the setting is gone, as before PasteGate".to_owned(),
             Ok(ResetOutcome::Restored) => "the earlier setting is back".to_owned(),
@@ -388,6 +400,10 @@ fn check_running(gates: &Gates, status: Option<Status>, say: &mut impl FnMut(Opt
             );
         }
     }
+    if status.outgoing.unprotected {
+        // The problem above says it.
+        return;
+    }
     let closed = gates.gate(macos::Direction::Outgoing) == Gate::Closed;
     say(
         Some(closed),
@@ -426,6 +442,12 @@ fn check_gates(
             .flatten()
         {
             say(Some(false), &format!("the {direction} setting: {error}"));
+        }
+        if set.is_err() && direction == macos::Direction::Outgoing {
+            say(
+                Some(false),
+                "outgoing copies are NOT protected on this Mac, whatever the settings of PasteGate say",
+            );
         }
         if set.is_err() || back.is_err() {
             continue;
@@ -566,6 +588,44 @@ mod tests {
             paths.is_first_run(),
             "the app still makes its configuration"
         );
+    }
+
+    #[test]
+    fn ctrl_c_cannot_stop_a_reset_in_the_middle() {
+        let domain = "io.github.geiserx.pastegate.test.reset-signals";
+        let gates = Gates::with_domains(domain, &format!("{domain}-journal"));
+        let clipboard = Clipboard::named(domain);
+        // Each thread has its own set of blocked signals.
+        let is_blocked = |signal| {
+            // SAFETY: a signal set is plain data, and both pointers are valid.
+            unsafe {
+                let mut blocked = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut blocked);
+                libc::sigismember(&blocked, signal) == 1
+            }
+        };
+        assert!(!is_blocked(libc::SIGINT));
+        let _ = reset_gates(&gates, &clipboard);
+        assert!(is_blocked(libc::SIGINT) && is_blocked(libc::SIGTERM));
+    }
+
+    #[test]
+    fn an_unprotected_direction_is_a_failure_and_never_just_a_policy() {
+        let gates = Gates::with_domains(
+            "io.github.geiserx.pastegate.test.unprotected",
+            "io.github.geiserx.pastegate.test.unprotected-journal",
+        );
+        let mut status = sample();
+        assert!(!describe(&status).contains("NOT protected"));
+        status.outgoing.unprotected = true;
+        status.problems.push("it is NOT protected".to_owned());
+        assert!(describe(&status).contains("outgoing: never, but NOT protected"));
+        let mut said = Vec::new();
+        check_running(&gates, Some(status), &mut |good, text| {
+            said.push((good, text.to_owned()));
+        });
+        // Not also "that is right only during a share".
+        assert_eq!(said, [(Some(false), "it is NOT protected".to_owned())]);
     }
 
     #[test]

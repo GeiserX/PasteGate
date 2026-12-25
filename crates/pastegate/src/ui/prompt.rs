@@ -22,7 +22,7 @@ const WIDTH: f64 = 340.0;
 const HEIGHT: f64 = 128.0;
 const PREVIEW: f64 = 150.0;
 const LONGEST_PREVIEW: usize = 400;
-/// The panel can appear under a click that was meant for something else.
+/// The panel can appear or move under a click that was meant for something else.
 const TOO_FAST_MS: u64 = 500;
 
 define_class!(
@@ -54,6 +54,7 @@ pub struct PromptPanel {
     pub panel: Retained<NSPanel>,
     facts: Retained<NSTextField>,
     countdown: Retained<NSTextField>,
+    /// When it came to the place where it is now.
     shown_at: u64,
     previewed: bool,
 }
@@ -132,21 +133,26 @@ impl PromptPanel {
     }
 
     /// Shows it at [`PromptPanel::put`] and leaves the focus where it is.
-    pub fn show(&self, mtm: MainThreadMarker, above: f64) {
+    pub fn show(&mut self, mtm: MainThreadMarker, above: f64) {
         self.put(mtm, above);
         self.panel.orderFrontRegardless();
     }
 
     /// Puts it below the menu bar at the right, under other prompts that are
-    /// `above` points high together.
-    pub fn put(&self, mtm: MainThreadMarker, above: f64) {
+    /// `above` points high together. At a new place it takes no click at first,
+    /// because that one was meant for what was there before.
+    pub fn put(&mut self, mtm: MainThreadMarker, above: f64) {
         if let Some(screen) = NSScreen::mainScreen(mtm) {
             let free = screen.visibleFrame();
             let size = self.panel.frame().size;
             let mut corner = free.origin;
             corner.x += free.size.width - size.width - 12.0;
             corner.y += free.size.height - size.height - 12.0 - above;
+            let before = self.panel.frame().origin;
             self.panel.setFrameOrigin(corner);
+            if self.panel.frame().origin != before {
+                self.shown_at = clock::now().mono.0;
+            }
         }
     }
 

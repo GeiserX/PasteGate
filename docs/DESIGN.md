@@ -134,7 +134,7 @@ Measured between two Macs on macOS 26.6.1 and 26.7.4: each key closes its own di
 
 ### What PasteGate does
 
-**Outgoing.** The gate is closed all the time while PasteGate runs, also under `always`. For each allowed copy, PasteGate opens the gate, writes the same content again, waits 0.3 seconds and closes the gate. The gate is also open during the write. That takes milliseconds, but when macOS is slow it can take up to 3 seconds more. Then PasteGate gives up and closes the gate. So a password stays back even under `always`, and an earlier clipboard that comes back is never offered.
+**Outgoing.** The gate is closed all the time while PasteGate runs, also under `always`. For each allowed copy, PasteGate opens the gate, writes the same content again, waits 0.3 seconds and closes the gate. The gate is also open during the write. That takes milliseconds, but when macOS is slow it can take up to 3 seconds more. Then PasteGate gives up and closes the gate. So the gate is open for up to 3.3 seconds, but only if macOS saves the setting that closes it. If that fails, PasteGate tries once more at once and then every second. The gate can stay open for all that time, and PasteGate shows that outgoing copies are not protected. So a password stays back even under `always`, and an earlier clipboard that comes back is never offered.
 
 **Incoming.** The gate is open only while some incoming copy could be allowed: by the policy, a timed window or a rule. macOS puts an arrival on the clipboard before anybody can decide. PasteGate then takes it off if it must not cross yet, and puts the earlier clipboard back. A blocked arrival is removed without a download. A held one is downloaded, kept in memory and delivered after a yes.
 
@@ -142,11 +142,12 @@ Measured between two Macs on macOS 26.6.1 and 26.7.4: each key closes its own di
 
 - An allowed share starts 2 seconds after the last change of the clipboard. Until then, the user can cancel it, and a newer copy replaces it.
 - A pause, a reset or a quit puts the settings back 2.5 seconds after the last change of the clipboard. Until then the outgoing gate stays closed. If a copy arrives at that moment, the gate closes again and the wait starts again.
-- Before that, a pause, a reset or a quit waits for each write that macOS has not finished, because the earlier clipboard is only in memory. If a write takes longer than 45 seconds, a quit ends without it.
+- Before that, a pause, a reset or a quit waits for each write that macOS has not finished, because the earlier clipboard is only in memory. It also finishes the work that has started, and it still delivers an incoming copy that the user let in. If all this takes longer than 45 seconds, macOS hangs, and a quit goes on without it.
 - PasteGate counts as paused only when both settings are back. Until then it tries again every second and shows the problem. A quit gives up after 5 seconds, and `pastegate reset` can put the setting back later.
 - If macOS takes no new write, a removal of an incoming copy is tried again after 1 second, and then at longer intervals up to 8 seconds.
 - At every start, the outgoing gate closes before anything else. This repairs a gate that a killed process left open.
 - PasteGate checks both gates every second and closes one that another program opened.
+- An allowed incoming copy is delivered only over the clipboard that PasteGate knows. If a newer copy came after the approval, that one stays, and PasteGate says that the allowed one was not delivered.
 
 **Access to the clipboard.** PasteGate reads the content of a copy only when it needs it: to share it, to hold it, to check a text pattern or to put it back later. With the default preset and no rules, it reads no content. Newer versions of macOS can ask the user, or refuse, when an app reads the clipboard. In both cases PasteGate shows the problem and the copy does not cross. It never causes the prompt by itself in the state in which each read shows one.
 
@@ -163,7 +164,9 @@ Measured between two Macs with macOS 26:
 ### What PasteGate cannot prevent
 
 - An incoming copy can be pasted for a moment, until PasteGate has taken it off the clipboard. For a held copy this lasts until its download ends.
-- A copy made while the gate is open for another one can cross. That is 0.3 seconds plus the time of the write, so up to 3.3 seconds when macOS is slow. PasteGate takes it back, and shows a warning, also when that worked, because a device that already read the copy keeps it.
+- A copy made while the gate is open for another one can cross. That is 0.3 seconds plus the time of the write, so up to 3.3 seconds when macOS is slow, and longer when macOS does not save the setting that closes the gate. PasteGate takes the copy back and shows a warning, also when that worked, because a device that already read the copy keeps it.
+- The warning can be missing. PasteGate looks at the clipboard once, after the share. If an incoming copy or an empty clipboard has already replaced the exposed copy by then, PasteGate cannot tell that there was one. If there were several, it reports only the last one. If the gate does not close, PasteGate reports that outgoing copies are not protected instead.
+- Another setting can keep the outgoing gate open, for example a value for this Mac only or a managed profile. It wins over the value that PasteGate writes. Then macOS can offer every copy to the other devices, also under `never`, and PasteGate cannot stop that. It reads each setting back, so it sees this. The icon shows an error, and the menu, `pastegate status` and `pastegate check` say that outgoing copies are NOT protected. PasteGate tries again every second. The way out is to remove the other setting or to switch off Universal Clipboard.
 - If the process is killed in that time, the outgoing gate stays open until the next start.
 - After a kill at any other time, the outgoing gate stays closed until the next start or `pastegate reset`.
 - The clipboard is empty after a removed arrival when the earlier content is not known. That is the case when macOS refuses the read, or when the earlier content came from another device before PasteGate started.

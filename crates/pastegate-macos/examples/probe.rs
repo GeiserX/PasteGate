@@ -183,7 +183,7 @@ mod mac {
                 )?,
                 ["deliver"] => {
                     let written = use_up(&mut self.held, "nothing is held", |held| {
-                        Ok(self.clipboard.deliver(held)?)
+                        Ok(self.clipboard.deliver(self.clipboard.count(), held)?)
                     })?;
                     format!("{written:?}")
                 }

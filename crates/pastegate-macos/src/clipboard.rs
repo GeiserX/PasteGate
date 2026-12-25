@@ -615,6 +615,23 @@ mod tests {
     }
 
     #[test]
+    fn the_count_never_waits_for_a_write_that_hangs() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.pause_inside_writes(Duration::from_secs(1));
+        let before = clipboard.count();
+        thread::scope(|scope| {
+            scope.spawn(|| clipboard.write(&text("slow")).unwrap());
+            while clipboard.count() == before {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let start = Instant::now();
+            clipboard.count();
+            assert!(start.elapsed() < Duration::from_millis(500));
+            assert!(clipboard.is_writing(), "it still has the lock");
+        });
+    }
+
+    #[test]
     fn a_write_without_a_free_place_never_starts() {
         let mut clipboard = TestClipboard::new();
         clipboard.delay_writes(Duration::from_millis(300));

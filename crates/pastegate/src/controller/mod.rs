@@ -41,14 +41,16 @@ pub const SHARE_AFTER: Duration = QUIET_TIME;
 pub const SETTLE: Duration = Duration::from_millis(150);
 /// How often the gates and the configuration file are checked.
 const CHECK_EVERY: Duration = Duration::from_secs(1);
-/// A download ends after 30 seconds, and then the write behind it. If one takes
-/// longer than this, macOS hangs, and quitting ends without it. Then the end of
-/// the process also ends the write.
+/// A download ends after 30 seconds, and then the write behind it. If the work on
+/// the clipboard takes longer than this, macOS hangs, and quitting ends without
+/// it. Then the end of the process also ends the write.
 const LONGEST_WRITE: Duration = Duration::from_secs(45);
 /// How long quitting tries to put a setting back that macOS does not save.
 const LONGEST_RESTORE: Duration = Duration::from_secs(5);
 /// The longest time between two tries to remove an incoming copy.
 const RETRY_AT_LEAST_EVERY: Duration = Duration::from_secs(8);
+const OVERTAKEN: &str =
+    "An allowed incoming copy was not delivered, because a newer copy came first.";
 /// A possible leak stays in the menu for at least this long.
 const SHOW_LEAK: Duration = Duration::from_secs(60);
 
@@ -157,6 +159,7 @@ pub enum Message {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Topic {
+    Unprotected,
     Config,
     Gates,
     Windows,
@@ -251,10 +254,14 @@ pub struct Controller<M, S> {
     problems: BTreeMap<Topic, String>,
     leak_seen: Option<Mono>,
     notice: Option<String>,
+    /// The notice is about the next copy that is decided, so that one keeps it.
+    keeps_notice: bool,
+    /// The outgoing gate must be closed, and macOS does not confirm it.
+    unprotected: bool,
     resets: Vec<Reply>,
     /// While it stops: when the clipboard is quiet long enough.
     restore_at: Option<Mono>,
-    /// While it stops: since when only an unfinished write holds it up.
+    /// While it stops: since when work on the clipboard holds it up.
     writing_since: Option<Mono>,
     /// While it stops: since when macOS does not take a setting back.
     failing_since: Option<Mono>,
@@ -265,6 +272,7 @@ pub struct Controller<M, S> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Running {
     Share,
+    Deliver,
     Other,
 }
 
@@ -325,6 +333,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             problems: BTreeMap::new(),
             leak_seen: None,
             notice: None,
+            keeps_notice: false,
+            unprotected: false,
             resets: Vec::new(),
             restore_at: None,
             writing_since: None,
@@ -332,7 +342,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             finished: false,
             shown: None,
         };
-        this.note_gate(closed);
+        this.note_outgoing(closed);
         this.perform(now, effects, None);
         this.after(now);
         this
@@ -344,8 +354,12 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             None => {}
             Some(Message::Changed(change)) => self.changed(now, change),
             Some(Message::Done(outcome)) => {
-                self.running = None;
+                let shared = self.running.take() == Some(Running::Share);
                 self.done(now, outcome);
+                if shared {
+                    // It may have failed to close the gate.
+                    self.set_gates();
+                }
             }
             Some(Message::Command(Command::Reset, reply)) => {
                 self.suspend(now, State::Pausing);
@@ -430,8 +444,20 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         if self.running.is_some() {
             return;
         }
-        if let Some(job) = self.jobs.pop_front() {
+        if matches!(self.jobs.front(), Some(Job::Deliver { .. }))
+            && (self.mac.count() > self.last.count || (self.late_put_back && self.mac.is_writing()))
+        {
+            // Something is there that nobody has looked at yet, or comes soon. It
+            // is reported, and that decides whether the item still goes there.
+            return;
+        }
+        if let Some(mut job) = self.jobs.pop_front() {
             self.running = Some(Running::Other);
+            if let Job::Deliver { over, .. } = &mut job {
+                // Our own writes can have changed it since the approval.
+                *over = self.last.count;
+                self.running = Some(Running::Deliver);
+            }
             return self.mac.start(job);
         }
         if self
@@ -473,6 +499,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             }
             return;
         }
+        self.overtake();
         if self.state != State::Running {
             return;
         }
@@ -518,6 +545,26 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         self.problems.remove(&Topic::Stuck);
     }
 
+    /// A newer copy came, so an item that was allowed before it must not replace
+    /// it. A delivery that runs already checks that itself.
+    fn overtake(&mut self) {
+        if self.running == Some(Running::Deliver) {
+            return;
+        }
+        if self.held.incoming.take_if(|held| held.released).is_some() {
+            self.jobs.retain(|job| !matches!(job, Job::Deliver { .. }));
+            self.notice = Some(OVERTAKEN.to_owned());
+            self.keeps_notice = true;
+        }
+    }
+
+    /// A new copy is decided now, so what happened to the last one is over.
+    fn clear_notice(&mut self) {
+        if !std::mem::take(&mut self.keeps_notice) {
+            self.notice = None;
+        }
+    }
+
     /// A copy from another device is on the clipboard.
     fn arrived(&mut self, now: Now, change: Change) {
         if self.told.replace(change.count) == Some(change.count) {
@@ -525,7 +572,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         }
         // An allowed item from before is older than this one.
         self.jobs.retain(|job| !matches!(job, Job::Deliver { .. }));
-        self.notice = None;
+        self.clear_notice();
         let event = self.new_item(Direction::Incoming, &change);
         self.feed_copy(now, event, change);
     }
@@ -535,7 +582,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         if change.types.is_empty() || self.told.replace(change.count) == Some(change.count) {
             return;
         }
-        self.notice = None;
+        self.clear_notice();
         if self
             .leak_seen
             .is_some_and(|at| now.mono >= later(at, SHOW_LEAK))
@@ -621,6 +668,14 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             }
             // The newer copy is reported on its own.
             Outcome::NotShared(Error::Changed) => {}
+            Outcome::NotShared(Error::GateNotConfirmed {
+                wanted: Gate::Closed,
+                ..
+            }) => {
+                self.notice = Some(
+                    "The copy was shared, but the outgoing gate did not close after it.".to_owned(),
+                );
+            }
             Outcome::NotShared(error) => {
                 self.notice = Some(format!("The copy was not shared: {error}."));
             }
@@ -651,6 +706,12 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                         self.notice = Some(
                             "The incoming copy appears when macOS ends a download.".to_owned(),
                         );
+                    }
+                    Err(Error::Changed) => {
+                        self.notice = Some(OVERTAKEN.to_owned());
+                        // The newer copy may not be decided yet.
+                        self.keeps_notice = self.mac.count() > self.last.count
+                            || self.told != Some(self.last.count);
                     }
                     Err(error) => {
                         self.notice = Some(format!(
@@ -781,6 +842,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 if held.released {
                     self.jobs.push_back(Job::Deliver {
                         count,
+                        over: self.last.count,
                         item: content,
                     });
                     return;
@@ -803,6 +865,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     /// Somebody made a copy while the outgoing gate was open for another one.
     /// Taking it back ends the offer, but a device that read it keeps it.
     fn exposed(&mut self, now: Now, mut change: Change, withdrawn: Result<Withdrawal, Error>) {
+        self.overtake();
         let after = match &withdrawn {
             Ok(Withdrawal::Rewritten { .. }) => "PasteGate took it back".to_owned(),
             Ok(Withdrawal::Replaced) => "A newer copy replaced it".to_owned(),
@@ -924,8 +987,10 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 Effect::Suspend => {
                     self.share = None;
                     self.settling = None;
-                    // What must not stay on the clipboard still has to go.
-                    self.jobs.retain(|job| matches!(job, Job::TakeOff { .. }));
+                    // What must not stay on the clipboard still has to go, and
+                    // what the user let in still comes.
+                    self.jobs
+                        .retain(|job| matches!(job, Job::TakeOff { .. } | Job::Deliver { .. }));
                 }
                 Effect::WindowsChanged(windows) => {
                     self.save_windows(windows);
@@ -992,6 +1057,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 Place::Memory(content) => {
                     self.jobs.push_back(Job::Deliver {
                         count: held.change.count,
+                        over: self.last.count,
                         item: content,
                     });
                     held.place = Place::Leaving;
@@ -1118,15 +1184,38 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             return;
         }
         let found = self.mac.gates();
-        let mut result = Ok(());
-        if found.outgoing != Gate::Closed && self.running != Some(Running::Share) {
-            result = self.mac.set_gate(Direction::Outgoing, Gate::Closed);
+        if self.running != Some(Running::Share) {
+            let mut closed = Ok(());
+            if found.outgoing != Gate::Closed {
+                closed = self.mac.set_gate(Direction::Outgoing, Gate::Closed);
+            }
+            self.note_outgoing(closed);
         }
         let incoming = self.incoming_gate();
+        let mut result = Ok(());
         if found.incoming != incoming {
-            result = result.and(self.mac.set_gate(Direction::Incoming, incoming));
+            result = self.mac.set_gate(Direction::Incoming, incoming);
         }
         self.note_gate(result);
+    }
+
+    /// Nobody can stop macOS from offering a copy when a setting that we cannot
+    /// change keeps the gate open. So the least is to say it.
+    fn note_outgoing(&mut self, closed: Result<(), Error>) {
+        self.unprotected = closed.is_err();
+        match closed {
+            Ok(()) => {
+                self.problems.remove(&Topic::Unprotected);
+            }
+            Err(error) => {
+                self.problems.insert(
+                    Topic::Unprotected,
+                    format!(
+                        "Outgoing copies are NOT protected: {error}. Each copy on this Mac can reach your other devices, whatever the settings here say."
+                    ),
+                );
+            }
+        }
     }
 
     fn note_gate(&mut self, result: Result<(), Error>) {
@@ -1188,10 +1277,12 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     /// before an incoming copy is only in memory. And if it came back after the
     /// outgoing gate opened, macOS would offer it to the other devices.
     fn is_busy(&mut self, now: Now) -> bool {
-        if self.running.is_some() || !self.jobs.is_empty() {
-            return true;
-        }
-        if !self.mac.is_writing() && self.stuck.is_none() {
+        // A job can hang behind a write that macOS never ends, so it counts too.
+        let is_pending = self.running.is_some()
+            || !self.jobs.is_empty()
+            || self.mac.is_writing()
+            || self.stuck.is_some();
+        if !is_pending {
             self.writing_since = None;
             return false;
         }
@@ -1230,7 +1321,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 if self.mac.count() != count {
                     // A copy came at the same moment. Close, and wait again.
                     let closed = self.mac.set_gate(Direction::Outgoing, Gate::Closed);
-                    self.note_gate(closed);
+                    self.note_outgoing(closed);
                     self.last.at = now.mono;
                     self.restore_at = Some(later(now.mono, QUIET));
                     return;
@@ -1239,6 +1330,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 self.note_gate(result);
                 if restored {
                     self.failing_since = None;
+                    // From here on nobody expects it to be closed.
+                    self.note_outgoing(Ok(()));
                 }
                 // Each check tries a setting again that is not back yet.
                 let since = (!restored).then(|| *self.failing_since.get_or_insert(now.mono));
@@ -1428,6 +1521,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 .map(|config| config.default_policy(direction).as_str().to_owned()),
             window_ends_ms: window.map(|window| window.ends.0),
             can_cross: self.can_cross(direction),
+            unprotected: direction == Direction::Outgoing && self.unprotected,
             waiting: self.waiting(direction, now),
         };
         let windows = self.engine.windows();
