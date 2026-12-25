@@ -48,6 +48,11 @@ struct World {
     put_back_waits: Option<u64>,
     /// The same for the write of the next share. Its job gives up after 3 s.
     share_waits: Option<u64>,
+    /// The same for the write of the next delivery.
+    late_delivery: Option<u64>,
+    /// The late write lands right after the next question of the controller
+    /// about the count or the writes.
+    lands_after_a_question: bool,
     /// Too many earlier writes wait, so no new one starts.
     writes_full: bool,
     /// What the running share writes.
@@ -113,6 +118,8 @@ impl World {
             late_write: None,
             put_back_waits: None,
             share_waits: None,
+            late_delivery: None,
+            lands_after_a_question: false,
             writes_full: false,
             shared: None,
             withdrawal: None,
@@ -179,14 +186,32 @@ impl World {
                 self.busy = Some((job, end));
             }
         }
-        if let Some((_, over, content)) = self.late_write.take_if(|(at, ..)| self.ms >= *at)
-            && over == self.count
+        if self
+            .late_write
+            .as_ref()
+            .is_some_and(|(at, ..)| self.ms >= *at)
         {
-            self.put(Origin::Own, content);
+            self.land();
         }
         if self.ms.is_multiple_of(100) && self.reported != self.count {
             self.reported = self.count;
             self.news.push_back(Message::Changed(self.current()));
+        }
+    }
+
+    /// The late write ends. Over a newer copy it writes nothing.
+    fn land(&mut self) {
+        if let Some((_, over, content)) = self.late_write.take()
+            && over == self.count
+        {
+            self.put(Origin::Own, content);
+        }
+    }
+
+    /// The controller asked something, and has its answer.
+    fn asked(&mut self) {
+        if std::mem::take(&mut self.lands_after_a_question) {
+            self.land();
         }
     }
 
@@ -219,6 +244,12 @@ impl World {
             Job::TakeOff { keep: true, .. } => {
                 self.downloads += 1;
                 self.ms + self.download.min(34_000)
+            }
+            Job::Deliver { item, over, .. } if self.late_delivery.is_some() => {
+                let wait = self.late_delivery.take().expect("some");
+                self.late_write = Some((self.ms + wait, *over, item.clone()));
+                self.delivered = Some(Err(Error::WriteStillRunning));
+                self.ms + 3_000
             }
             Job::Deliver { item, over, .. } => {
                 self.waiting_delivery = Some((self.ms + self.delivery_waits, *over, item.clone()));
@@ -361,11 +392,16 @@ struct FakeMac(Shared);
 
 impl Mac for FakeMac {
     fn count(&self) -> isize {
-        self.0.borrow().count
+        let mut world = self.0.borrow_mut();
+        let count = world.count;
+        world.asked();
+        count
     }
     fn is_writing(&self) -> bool {
-        let world = self.0.borrow();
-        world.late_write.is_some() || (world.share_hangs && world.busy.is_some())
+        let mut world = self.0.borrow_mut();
+        let is_writing = world.late_write.is_some() || (world.share_hangs && world.busy.is_some());
+        world.asked();
+        is_writing
     }
     fn access(&self) -> Access {
         self.0.borrow().access
@@ -1547,6 +1583,64 @@ fn a_late_share_is_no_newer_copy() {
         assert_eq!(test.wait_of(Direction::Incoming), None);
         assert_ne!(test.status().notice.as_deref(), Some(OVERTAKEN));
     }
+}
+
+#[test]
+fn a_write_that_lands_between_the_two_questions_is_not_missed() {
+    let mut test = Test::new("ask", "always");
+    test.phone_copies("allowed");
+    test.run(1_000);
+    let id = test.last_prompt().id;
+    test.world.borrow_mut().share_waits = Some(60_000);
+    test.copy("mine");
+    test.run(7_000);
+    let before = test.world.borrow().count;
+    test.world.borrow_mut().lands_after_a_question = true;
+    test.send(Message::Allow(id));
+    assert_eq!(test.world.borrow().count, before + 1, "it landed just now");
+    assert!(test.world.borrow().busy.is_none(), "so nothing starts yet");
+    test.run(3_000);
+    assert_eq!(test.on_mac(), "allowed");
+    assert_ne!(test.status().notice.as_deref(), Some(OVERTAKEN));
+}
+
+#[test]
+fn a_copy_that_a_late_write_put_there_comes_back_after_an_arrival() {
+    for is_share in [true, false] {
+        let mut test = Test::new("ask", if is_share { "always" } else { "never" });
+        let name = if is_share {
+            test.world.borrow_mut().share_waits = Some(5_000);
+            test.copy("mine");
+            "mine"
+        } else {
+            test.copy("before");
+            test.run(1_000);
+            test.phone_copies("allowed");
+            test.run(1_000);
+            test.world.borrow_mut().late_delivery = Some(7_000);
+            test.send(Message::Allow(test.last_prompt().id));
+            "allowed"
+        };
+        test.run(6_000);
+        assert!(test.world.borrow().late_write.is_some());
+        test.run(4_000);
+        assert_eq!(test.on_mac(), name, "the late write landed");
+        test.phone_copies("incoming");
+        test.run(1_000);
+        assert_eq!(test.on_mac(), name, "back after the arrival");
+        assert_eq!(test.wait_of(Direction::Incoming), Some(Wait::Answer));
+    }
+
+    // A newer copy ends the late write, and then that copy comes back.
+    let mut test = Test::new("ask", "always");
+    test.world.borrow_mut().share_waits = Some(5_000);
+    test.copy("mine");
+    test.run(6_000);
+    test.copy("newer");
+    test.run(5_000);
+    test.phone_copies("incoming");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "newer");
 }
 
 #[test]

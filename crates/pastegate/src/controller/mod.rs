@@ -244,6 +244,8 @@ pub struct Controller<M, S> {
     earlier: Option<(isize, Snapshot)>,
     /// macOS puts the earlier clipboard back when a download ends.
     late_put_back: bool,
+    /// What a share or a delivery still writes, because macOS made it wait.
+    late_write: Option<Snapshot>,
     stuck: Option<Stuck>,
     /// How often the removal of the last incoming copy failed.
     failed_removals: u32,
@@ -324,6 +326,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             share: None,
             earlier: None,
             late_put_back: false,
+            late_write: None,
             stuck: None,
             failed_removals: 0,
             jobs: VecDeque::new(),
@@ -449,8 +452,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         {
             // Something is there that nobody has looked at yet, or a late write
             // of ours still comes. It is reported, and that decides whether the
-            // item still goes there. The writes are asked about first, so the
-            // count knows each one that ended.
+            // item still goes there. The order matters. A write that is over when
+            // the first question comes is in the count. The other way round, one
+            // that ends between the two would be in neither answer.
             return;
         }
         if let Some(mut job) = self.jobs.pop_front() {
@@ -495,14 +499,22 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         self.settling = None;
         self.removal_is_over();
         if change.origin == Origin::Own {
+            let late = self.late_write.take();
             // This also ends while PasteGate pauses.
             if std::mem::take(&mut self.late_put_back) {
                 self.was_put_back(now, change.count);
+            } else if let Some(content) = late
+                && self.needs_earlier()
+            {
+                // As after a write in time, or the next arrival would empty the
+                // clipboard.
+                self.earlier = Some((change.count, content));
             }
             return;
         }
-        // A late put-back writes only over the incoming copy, so it is off.
+        // A late write goes only over the copy before this one, so it is off.
         self.late_put_back = false;
+        self.late_write = None;
         self.overtake();
         if self.state != State::Running {
             return;
@@ -659,6 +671,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                     }
                     Err(Error::Changed) => {}
                     Err(error) => {
+                        if error == Error::WriteStillRunning {
+                            self.late_write = Some(content);
+                        }
                         self.notice = Some(format!("The copy was not shared: {}.", why(&error)));
                     }
                 }
@@ -707,6 +722,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                         }
                     }
                     Err(Error::WriteStillRunning) => {
+                        self.late_write = Some(item);
                         self.notice = Some(
                             "The incoming copy appears when macOS ends a download.".to_owned(),
                         );
