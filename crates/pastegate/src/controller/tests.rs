@@ -1516,7 +1516,10 @@ fn a_window_that_could_not_be_saved_is_shown_and_saved_later() {
     test.run(1_500);
     assert_eq!(test.status().problems, Vec::<String>::new());
     let answer = test.command(Command::End { direction: None }).unwrap();
-    assert_eq!(answer, "the timed window is over, and this is saved for a restart");
+    assert_eq!(
+        answer,
+        "the timed window is over, and this is saved for a restart"
+    );
     test.kill();
     test.launch();
     assert!(test.status().outgoing.window_ends_ms.is_none());
