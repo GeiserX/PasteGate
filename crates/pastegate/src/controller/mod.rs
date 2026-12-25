@@ -217,6 +217,28 @@ struct Last {
     at: Mono,
 }
 
+/// A write of ours that was not seen on the clipboard yet. It is known from the
+/// start of its job, because the watcher can report it before the job ends, and
+/// macOS can also make it wait until long after that.
+#[derive(Debug, Clone)]
+struct Write {
+    /// The change count that it replaces. It lands as the next one or never.
+    over: isize,
+    what: Writing,
+}
+
+#[derive(Debug, Clone)]
+enum Writing {
+    /// The clipboard from before an incoming copy.
+    PutBack,
+    /// The copy that is there already, to share it.
+    Same,
+    /// An exposed copy, taken back.
+    Exposed(Change),
+    /// An incoming item.
+    Delivery(Snapshot),
+}
+
 /// See the [module](self).
 pub struct Controller<M, S> {
     mac: M,
@@ -242,10 +264,7 @@ pub struct Controller<M, S> {
     share: Option<Share>,
     /// What is on the clipboard, to put it back after an incoming copy.
     earlier: Option<(isize, Snapshot)>,
-    /// macOS puts the earlier clipboard back when a download ends.
-    late_put_back: bool,
-    /// What a share or a delivery still writes, because macOS made it wait.
-    late_write: Option<Snapshot>,
+    write: Option<Write>,
     stuck: Option<Stuck>,
     /// How often the removal of the last incoming copy failed.
     failed_removals: u32,
@@ -275,6 +294,8 @@ pub struct Controller<M, S> {
 enum Running {
     Share,
     Deliver,
+    /// The item is on the clipboard already, and the job has not ended yet.
+    Delivered,
     Other,
 }
 
@@ -325,8 +346,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             held: PerDirection::default(),
             share: None,
             earlier: None,
-            late_put_back: false,
-            late_write: None,
+            write: None,
             stuck: None,
             failed_removals: 0,
             jobs: VecDeque::new(),
@@ -357,9 +377,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             None => {}
             Some(Message::Changed(change)) => self.changed(now, change),
             Some(Message::Done(outcome)) => {
-                let shared = self.running.take() == Some(Running::Share);
-                self.done(now, outcome);
-                if shared {
+                let running = self.running.take();
+                self.done(now, running, outcome);
+                if running == Some(Running::Share) {
                     // It may have failed to close the gate.
                     self.set_gates();
                 }
@@ -390,7 +410,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             self.settling.as_ref().map(|(_, at)| *at),
             self.share
                 .as_ref()
-                .filter(|_| idle)
+                // Behind a write it waits for the next check or report.
+                .filter(|_| idle && self.write.is_none())
                 .map(|_| later(self.last.at, SHARE_AFTER)),
             self.stuck
                 .as_ref()
@@ -447,22 +468,31 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         if self.running.is_some() {
             return;
         }
-        if matches!(self.jobs.front(), Some(Job::Deliver { .. }))
-            && (self.mac.is_writing() || self.mac.count() > self.last.count)
-        {
-            // Something is there that nobody has looked at yet, or a late write
-            // of ours still comes. It is reported, and that decides whether the
-            // item still goes there. The order matters. A write that is over when
-            // the first question comes is in the count. The other way round, one
-            // that ends between the two would be in neither answer.
+        if matches!(self.jobs.front(), Some(Job::Deliver { .. })) && self.is_unsettled() {
+            // What comes is reported, and that decides whether the item still
+            // goes there.
             return;
         }
         if let Some(mut job) = self.jobs.pop_front() {
             self.running = Some(Running::Other);
-            if let Job::Deliver { over, .. } = &mut job {
-                // Our own writes can have changed it since the approval.
-                *over = self.last.count;
-                self.running = Some(Running::Deliver);
+            match &mut job {
+                Job::Deliver { over, item, .. } => {
+                    // Our own writes can have changed it since the approval.
+                    *over = self.last.count;
+                    self.running = Some(Running::Deliver);
+                    self.write = Some(Write {
+                        over: *over,
+                        what: Writing::Delivery(item.clone()),
+                    });
+                }
+                // Over a newer copy it writes nothing.
+                Job::TakeOff { arrival, .. } if arrival.count == self.last.count => {
+                    self.write = Some(Write {
+                        over: arrival.count,
+                        what: Writing::PutBack,
+                    });
+                }
+                _ => {}
             }
             return self.mac.start(job);
         }
@@ -475,9 +505,15 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             self.share = None;
         }
         if now.mono >= later(self.last.at, SHARE_AFTER)
+            // Two writes over the same copy could not be told apart.
+            && (self.write.is_none() || !self.is_unsettled())
             && let Some(share) = self.share.take()
         {
             self.running = Some(Running::Share);
+            self.write = Some(Write {
+                over: share.count,
+                what: Writing::Same,
+            });
             self.mac.start(Job::Share {
                 count: share.count,
                 marks: share.marks,
@@ -485,36 +521,32 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         }
     }
 
+    /// Whether something is on the clipboard that nobody has looked at yet, or a
+    /// write of ours still comes. The order matters. A write that is over when
+    /// the first question comes is in the count. The other way round, one that
+    /// ends between the two would be in neither answer.
+    fn is_unsettled(&self) -> bool {
+        self.mac.is_writing() || self.mac.count() > self.last.count
+    }
+
     // ---- What is on the clipboard ----
 
     fn changed(&mut self, now: Now, change: Change) {
-        if change.count <= self.last.count {
-            return;
-        }
         let before = self.last.count;
-        self.last = Last {
-            count: change.count,
-            at: now.mono,
-        };
-        self.settling = None;
-        self.removal_is_over();
-        if change.origin == Origin::Own {
-            let late = self.late_write.take();
-            // This also ends while PasteGate pauses.
-            if std::mem::take(&mut self.late_put_back) {
-                self.was_put_back(now, change.count);
-            } else if let Some(content) = late
-                && self.needs_earlier()
-            {
-                // As after a write in time, or the next arrival would empty the
-                // clipboard.
-                self.earlier = Some((change.count, content));
-            }
+        let is_new = change.count > before;
+        if is_new {
+            self.last = Last {
+                count: change.count,
+                at: now.mono,
+            };
+            self.settling = None;
+            self.removal_is_over();
+        }
+        // Also when a pause counted this change already.
+        self.settle_write(now, change.count, change.origin);
+        if !is_new || change.origin == Origin::Own {
             return;
         }
-        // A late write goes only over the copy before this one, so it is off.
-        self.late_put_back = false;
-        self.late_write = None;
         self.overtake();
         if self.state != State::Running {
             return;
@@ -529,6 +561,37 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             }
             Origin::Local => {
                 self.settling = Some((change, later(now.mono, SETTLE)));
+            }
+        }
+    }
+
+    /// The clipboard has this change count now. That ends our write over an
+    /// earlier one: it landed, or something else came first.
+    fn settle_write(&mut self, now: Now, count: isize, origin: Origin) {
+        let Some(write) = self.write.take_if(|write| count > write.over) else {
+            return;
+        };
+        if origin != Origin::Own || count != write.over + 1 {
+            return;
+        }
+        match write.what {
+            Writing::PutBack => match self.earlier {
+                Some((at, _)) => self.same_copy(at, count),
+                None => self.drop_outgoing(now),
+            },
+            Writing::Same => self.same_copy(write.over, count),
+            Writing::Exposed(mut change) => {
+                change.count = count;
+                if self.state == State::Running {
+                    self.copied(now, change);
+                }
+            }
+            Writing::Delivery(item) => {
+                if self.running == Some(Running::Deliver) {
+                    self.running = Some(Running::Delivered);
+                }
+                self.drop_outgoing(now);
+                self.earlier = self.needs_earlier().then_some((count, item));
             }
         }
     }
@@ -564,7 +627,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     /// A newer copy came, so an item that was allowed before it must not replace
     /// it. A delivery that runs already checks that itself.
     fn overtake(&mut self) {
-        if self.running == Some(Running::Deliver) {
+        if matches!(self.running, Some(Running::Deliver | Running::Delivered)) {
             return;
         }
         if self.held.incoming.take_if(|held| held.released).is_some() {
@@ -645,7 +708,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             })
     }
 
-    fn done(&mut self, now: Now, outcome: Outcome) {
+    fn done(&mut self, now: Now, running: Option<Running>, outcome: Outcome) {
         match outcome {
             Outcome::Looked(change) => self.looked(now, change),
             Outcome::Read(count, content) => self.read(now, count, content),
@@ -665,14 +728,17 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 match report.written {
                     Ok(written) => {
                         self.wrote(now, written.count);
-                        if self.needs_earlier() {
+                        if self.last.count == written.count && self.needs_earlier() {
                             self.earlier = Some((written.count, content));
                         }
                     }
                     Err(Error::Changed) => {}
                     Err(error) => {
-                        if error == Error::WriteStillRunning {
-                            self.late_write = Some(content);
+                        if error == Error::WriteStillRunning
+                            && let Some(write) = &self.write
+                            && self.needs_earlier()
+                        {
+                            self.earlier = Some((write.over, content));
                         }
                         self.notice = Some(format!("The copy was not shared: {}.", why(&error)));
                     }
@@ -704,30 +770,23 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                         .to_owned(),
                 );
             }
-            Outcome::Delivered {
-                count,
-                item,
-                written,
-            } => {
+            Outcome::Delivered { count, written } => {
+                if let Ok(written) = written {
+                    self.wrote(now, written.count);
+                }
                 // A newer copy can be here by now, and it still waits.
                 self.held
                     .incoming
                     .take_if(|held| held.released && held.change.count == count);
                 match written {
-                    Ok(written) => {
-                        self.wrote(now, written.count);
-                        if self.last.count == written.count {
-                            self.drop_outgoing(now);
-                            self.earlier = self.needs_earlier().then_some((written.count, item));
-                        }
-                    }
-                    Err(Error::WriteStillRunning) => {
-                        self.late_write = Some(item);
+                    Ok(_) => {}
+                    Err(Error::WriteStillRunning) if self.write.is_some() => {
                         self.notice = Some(
                             "The incoming copy appears when macOS ends a download.".to_owned(),
                         );
                     }
-                    Err(Error::Changed) => {
+                    Err(Error::WriteStillRunning) if running == Some(Running::Delivered) => {}
+                    Err(Error::Changed | Error::WriteStillRunning) => {
                         self.notice = Some(OVERTAKEN.to_owned());
                         // The newer copy may not be decided yet.
                         self.keeps_notice = self.mac.count() > self.last.count
@@ -753,6 +812,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         if self.last.count == count {
             self.told = Some(count);
         }
+        self.settle_write(now, count, Origin::Own);
     }
 
     fn read(&mut self, now: Now, count: isize, content: Result<Snapshot, Error>) {
@@ -802,15 +862,16 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         match put_back {
             Ok(PutBack::Earlier(written)) => {
                 self.wrote(now, written.count);
-                self.was_put_back(now, written.count);
                 self.removal_is_over();
             }
             Ok(PutBack::NewerCopy) => self.removal_is_over(),
             Err(Error::WriteStillRunning) => {
-                self.late_put_back = true;
-                self.notice = Some(
-                    "An incoming copy can be pasted until macOS ends its download.".to_owned(),
-                );
+                // Without it, the item left before the job said so.
+                if self.write.is_some() {
+                    self.notice = Some(
+                        "An incoming copy can be pasted until macOS ends its download.".to_owned(),
+                    );
+                }
             }
             Err(error) => {
                 // It is still there, and nothing reports it a second time.
@@ -829,13 +890,14 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         }
     }
 
-    /// The clipboard from before an incoming copy is back under a new count. It
-    /// is the same copy, so an answer about it still counts.
-    fn was_put_back(&mut self, now: Now, count: isize) {
-        let Some((at, _)) = &mut self.earlier else {
-            return self.drop_outgoing(now);
-        };
-        let old = std::mem::replace(at, count);
+    /// The copy with the change count `old` is on the clipboard under a new one.
+    /// So an answer about it still counts.
+    fn same_copy(&mut self, old: isize, count: isize) {
+        if let Some((at, _)) = &mut self.earlier
+            && *at == old
+        {
+            *at = count;
+        }
         if let Some(held) = &mut self.held.outgoing
             && held.change.count == old
         {
@@ -896,14 +958,35 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             Topic::Leak,
             format!("A copy made during a share may have reached your other devices. {after}."),
         );
+        let mut is_late = false;
         match withdrawn {
             Ok(Withdrawal::Rewritten { written, .. }) => change.count = written.count,
             // The newer one is reported on its own.
             Ok(Withdrawal::Replaced) => return,
+            Err(Error::WriteStillRunning) => {
+                let next = change.count + 1;
+                let is_copy = self.settling.is_some() || self.told == Some(next);
+                if self.last.count == next && !is_copy {
+                    // It landed before the job said so.
+                    change.count = next;
+                } else {
+                    is_late = true;
+                }
+            }
             Err(_) => {}
         }
+        if self.last.count > change.count {
+            // A newer one was reported already, and that one is decided.
+            return;
+        }
+        if is_late {
+            self.write = Some(Write {
+                over: change.count,
+                what: Writing::Exposed(change.clone()),
+            });
+        }
         self.last = Last {
-            count: self.last.count.max(change.count),
+            count: change.count,
             at: now.mono,
         };
         self.settling = None;

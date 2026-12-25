@@ -84,8 +84,6 @@ pub enum Outcome {
     Delivered {
         /// The change count of its arrival.
         count: isize,
-        /// The item.
-        item: Snapshot,
         /// How it went.
         written: Result<Written, Error>,
     },
@@ -123,14 +121,10 @@ pub fn perform(job: Job, clipboard: &Clipboard, gates: &Gates) -> Outcome {
             }
         }
         Job::Share { count, marks } => share(clipboard, gates, count, marks, options),
-        Job::Deliver { count, over, item } => {
-            let written = clipboard.deliver(over, &item);
-            Outcome::Delivered {
-                count,
-                item,
-                written,
-            }
-        }
+        Job::Deliver { count, over, item } => Outcome::Delivered {
+            count,
+            written: clipboard.deliver(over, &item),
+        },
     }
 }
 
