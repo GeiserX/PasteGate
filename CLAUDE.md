@@ -1,5 +1,7 @@
 @AGENTS.md
 
+The section below is for the maintainer. Contributors and their agents use GitHub issues and skip `bd`.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6cd5cc61 -->
 ## Beads Issue Tracker
 

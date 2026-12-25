@@ -35,7 +35,8 @@ reviews:
         This is the design the code follows. A change of behaviour changes this file in the same pull request.
     - path: ".github/workflows/**"
       instructions: |
-        Actions are pinned to a commit SHA. The job ci-ok is the one required check, so a new job must be in its needs list.
+        Actions are pinned to a commit SHA. The job ci-ok is the one required check, so a new job in ci.yml must be in its
+        needs list and in the results it compares. Other workflows, such as stale.yml, are exempt.
   tools:
     gitleaks:
       enabled: true

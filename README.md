@@ -18,7 +18,7 @@ Apple's Universal Clipboard is all or nothing: while it is on, what you copy on 
 - A policy for each direction: always, never, ask, after a delay, or only by hand
 - Rules by app, kind of content, size or text pattern; the first match decides
 - Timed windows that open a direction for some minutes and then close it again
-- Content that a password manager marks as concealed stays on your Mac, unless you switch that protection off
+- Content that a password manager marks as concealed is not shared, unless you switch that protection off (one short gap is under [Good to know](#good-to-know))
 - Presets such as *From iPhone only* and *Ask both ways*
 - A `pastegate` command for scripts, with `status --json`
 - No network connections, no accounts and no clipboard history
@@ -35,9 +35,12 @@ scripts/build-app.sh && open target/app/PasteGate.app
 
 An icon appears in the menu bar. PasteGate starts with *From iPhone only*: copies from your other devices arrive, and copies from this Mac stay here. When you quit, macOS gets its own settings back.
 
+The `pastegate` command is inside the app. To call it by name in this terminal, run `alias pastegate="$PWD/target/app/PasteGate.app/Contents/MacOS/pastegate"`.
+
 ## Good to know
 
 - macOS puts an incoming copy on the clipboard before any app can decide. It can be pasted for a moment, until PasteGate takes it off.
+- While PasteGate shares one copy, the way out is open for about a third of a second, or a few seconds when macOS is slow. Another copy made in that time can cross too, even a concealed one, and a device that read it keeps it.
 - PasteGate uses two undocumented macOS settings. Apple can change them in any update, and `pastegate check` tests what can be tested on your Mac.
 - After a crash, `pastegate reset` returns Universal Clipboard to normal.
 
