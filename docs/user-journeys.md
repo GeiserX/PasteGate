@@ -18,7 +18,8 @@ This is a living report. Each run updates it. The last run is below.
 
 | Surface | Entry point | Tested |
 | --- | --- | --- |
-| Install | `brew install --cask geiserx/pastegate/pastegate`, or the notarized zip from the release | yes |
+| Install (cask) | `brew install --cask geiserx/pastegate/pastegate` | yes |
+| Install (zip) | the notarized zip from the release | no — not walked this run |
 | Command line | `pastegate` (status, set, preset, open, close, pause, resume, reset, check) | yes |
 | Menu bar settings window | the icon in the menu bar | no — needs a person (see below) |
 | Docs | README, `docs/DESIGN.md` | read |
@@ -30,7 +31,7 @@ This is a living report. Each run updates it. The last run is below.
 | Install | "I have PasteGate on my Mac" | done | under a minute |
 | Readiness | "I can tell it works on my Mac" | done — `pastegate check` reported macOS knows both settings, Universal Clipboard is not switched off, and both directions can be set and read back | seconds |
 | Accept from the other device | "A copy from my phone lands on my Mac" | done — the other Mac's string arrived and stayed | about 2 seconds after the copy |
-| Hold back the other device | "A copy from my phone does not land" | done — the string never arrived, watched across its whole arrival window, and delivery resumed the moment the rule allowed it again | — |
+| Hold back the other device | "A copy from my phone does not land" | done — the string never arrived across the arrival window (the copy plus the 2-to-5-second carry), and delivery resumed the moment the rule allowed it again | — |
 | Share to the other device | "A copy on my Mac reaches my phone" | done — the Mac's string reached the other device | about 4 seconds after the copy |
 | Keep a copy on my Mac | "A copy on my Mac does not leave" | done — the string never reached the other device, while the same path delivered a minute earlier | — |
 | Recover | "I can put macOS back to normal" | done — `pastegate reset` reported the macOS settings are back; uninstall was clean | seconds |
@@ -41,7 +42,7 @@ This is a living report. Each run updates it. The last run is below.
 Each direction was tested both ways, with a live check that the link worked, so a block means the rule and not a dead link.
 
 - **Incoming = always:** the other Mac copied a string at 16:05:03; the Mac under test showed its own string until 16:05:03 and then the new string from 16:05:05, and kept it. Delivered.
-- **Incoming = never:** the Mac under test watched from before the other Mac copied (16:06:32) until well after (16:07:53). The other Mac held its string from 16:06:46 for 90 seconds. The string never showed, not even for one reading. Blocked. A delivery was shown on this same direction one minute before (16:05) and one minute after (16:09:11), so the link was alive on both sides of the block.
+- **Incoming = never:** the other Mac copied its string at 16:06:46 and held it for 90 seconds. Universal Clipboard carries a copy across in 2 to 5 seconds (the rig notes above), so the arrival window was about 16:06:48 to 16:06:51. The Mac under test watched from 16:06:32 to 16:07:53 — from 14 seconds before the copy to 67 seconds after it, which covers that whole arrival window with wide margin (the last 23 seconds of the 90-second hold were past the window and not watched). The string never showed across the watched interval, not even for one reading. Blocked. A delivery was shown on this same direction one minute before (16:05) and one minute after (16:09:11), so the link was alive on both sides of the block.
 - **Outgoing = always:** the Mac under test copied a string at 15:52:12; the other Mac showed it from 15:52:16 and kept it. Delivered.
 - **Outgoing = never:** the Mac under test copied a fresh string at 15:54:11 while the other Mac watched from 15:53:50 to 15:54:53. The other Mac never showed it. Blocked. The same direction had delivered about a minute before, so the link was alive.
 
