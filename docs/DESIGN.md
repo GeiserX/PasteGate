@@ -171,11 +171,12 @@ Measured between two Macs with macOS 26:
 - After a kill at any other time, the outgoing gate stays closed until the next start or `pastegate reset`.
 - macOS cannot check the clipboard and write to it in one step, and no app can lock it. So each write of PasteGate, to share, to put back or to deliver, has a gap. It lasts a few microseconds, and longer when macOS makes the write itself wait. Another copy can come at two moments:
   - **Between the check and the clearing.** That copy is lost, and PasteGate does not report it. The clipboard has what PasteGate wrote: the shared copy, the earlier one or the allowed one.
-  - **Between the clearing and the content.** macOS then refuses the content of PasteGate, so the newer copy stays as it is. If it came from another device and must not cross, PasteGate takes it off, and the clipboard can be empty after that.
+  - **Between the clearing and the content.** macOS then refuses the content of PasteGate, so the newer copy stays as it is. If it came from another device and must not cross, PasteGate takes it off and puts back what its own write had taken away.
   - In both cases nothing crosses that was not allowed, except a copy made while the gate is open for a share, as above. A blocked arrival never comes back.
 - The clipboard is empty after a removed arrival when the earlier content is not known:
   - macOS refused the read.
   - The arrival replaced a copy before PasteGate read it. PasteGate reads a new copy after about a quarter of a second, and later if it still works on something else.
+  - Two copies came within a tenth of a second, for example from two devices. PasteGate looks at the clipboard that often, so it sees only the last one and cannot tell what the first one was.
   - The earlier content came from another device, and it stayed because of the policy, a timed window, a rule or a pause. PasteGate does not download such an item.
   - The earlier content came from another device before PasteGate started.
 - The clipboard is also empty when macOS clears it for a write of PasteGate and then refuses the content for no known reason.

@@ -216,7 +216,7 @@ impl Clipboard {
     /// The gap of [`Clipboard::share`] is here as well. A copy made in the few
     /// microseconds between the last check and our write is lost, and it is not
     /// reported. One made in the middle of our write stays, and then `earlier`
-    /// is not put back.
+    /// is not put back. [`Change::after_clear`] of that copy tells it.
     pub fn discard(&self, arrival: &Change, earlier: Option<&Snapshot>) -> Result<PutBack> {
         if arrival.origin != Origin::Remote {
             return Err(Error::NotRemote);
@@ -373,7 +373,8 @@ mod tests {
         let now = clipboard.snapshot(clipboard.count(), OPTIONS).unwrap();
         assert_eq!((now.items().len(), now.text()), (1, Some("newer")));
         let change = clipboard.current();
-        assert_eq!((change.origin, change.after_own), (Origin::Local, false));
+        assert_eq!(change.origin, Origin::Local);
+        assert!(change.after_clear && !change.after_own);
     }
 
     #[test]

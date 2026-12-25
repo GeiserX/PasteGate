@@ -233,7 +233,7 @@ impl Clipboard {
                     .map(|types| types.iter().map(|t| t.to_string()).collect())
                     .unwrap_or_default()
             };
-            let (count, types, own_write, after_own) = loop {
+            let (count, types, own_write, before) = loop {
                 let count = pasteboard.changeCount();
                 let mut types = read_types();
                 // Asked after the types, because reading them can be slow and a
@@ -244,9 +244,12 @@ impl Clipboard {
                     types = read_types();
                 }
                 if pasteboard.changeCount() == count {
-                    let before = |own: &OwnWrite| own.count == count - 1 && own.landed;
-                    let after_own = self.own().iter().any(before);
-                    break (count, types, own_write, after_own);
+                    let before = self
+                        .own()
+                        .iter()
+                        .copied()
+                        .find(|own| own.count == count - 1);
+                    break (count, types, own_write, before);
                 }
             };
             drop(turn);
@@ -263,7 +266,8 @@ impl Clipboard {
                 size: own_write.map(|own| own.size),
                 source_app: (origin == Origin::Local).then(app_in_front).flatten(),
                 types,
-                after_own,
+                after_own: before.is_some_and(|own| own.landed),
+                after_clear: before.is_some_and(|own| !own.landed),
             }
         })
     }
@@ -312,8 +316,9 @@ impl Clipboard {
     ///   is there.
     /// - A copy made between the clearing and the content stays, because macOS
     ///   refuses the content of a write that is no longer the last one. The
-    ///   answer is [`Error::Changed`], and what was there before is gone. One
-    ///   more check before the content would only repeat what macOS does.
+    ///   answer is [`Error::Changed`], and what was there before is gone, which
+    ///   [`Change::after_clear`] tells. One more check before the content would
+    ///   only repeat what macOS does.
     pub(crate) fn write_over(
         &self,
         expected: Option<isize>,
@@ -639,7 +644,11 @@ mod tests {
         let refused = clipboard.current();
         assert_eq!((refused.origin, refused.types), (Origin::Own, vec![]));
         app.write(&text("three")).unwrap();
-        assert!(!clipboard.current().after_own, "nothing of ours was there");
+        let change = clipboard.current();
+        assert!(!change.after_own, "nothing of ours was there");
+        assert!(change.after_clear);
+        clipboard.other_app().write(&text("later")).unwrap();
+        assert!(!clipboard.current().after_clear);
     }
 
     #[test]
@@ -648,7 +657,8 @@ mod tests {
         for content in [text(""), Snapshot::new(Vec::new())] {
             clipboard.write(&content).unwrap();
             clipboard.other_app().write(&text("next")).unwrap();
-            assert!(clipboard.current().after_own);
+            let change = clipboard.current();
+            assert!(change.after_own && !change.after_clear);
         }
     }
 
@@ -673,6 +683,7 @@ mod tests {
         let change = clipboard.current();
         assert_eq!((change.count, change.origin), (before + 2, Origin::Local));
         assert!(!change.after_own, "our content was never there");
+        assert!(change.after_clear);
     }
 
     #[test]

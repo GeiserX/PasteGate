@@ -30,6 +30,7 @@ struct World {
     count: isize,
     origin: Origin,
     after_own: bool,
+    after_clear: bool,
     content: Snapshot,
     changed_at: u64,
     changed_before: u64,
@@ -113,6 +114,9 @@ struct Expected {
     can_stay: Option<String>,
     /// Copies that were made while the outgoing gate was open.
     exposed: BTreeSet<String>,
+    /// What PasteGate wrote while it was open. An arrival can end the offer.
+    offered: BTreeSet<String>,
+    last_arrival: u64,
     log: Vec<String>,
 }
 
@@ -131,6 +135,7 @@ impl World {
             count: 7,
             origin: Origin::Local,
             after_own: false,
+            after_clear: false,
             content: Snapshot::new(Vec::new()),
             changed_at: 0,
             changed_before: 0,
@@ -186,7 +191,9 @@ impl World {
 
     fn put(&mut self, origin: Origin, content: Snapshot) -> isize {
         self.count += 1;
-        self.after_own = self.origin == Origin::Own && !std::mem::take(&mut self.was_refused);
+        let was_refused = std::mem::take(&mut self.was_refused);
+        self.after_own = self.origin == Origin::Own && !was_refused;
+        self.after_clear = self.origin == Origin::Own && was_refused;
         self.origin = origin;
         self.content = content;
         self.expect();
@@ -203,9 +210,13 @@ impl World {
             Origin::Remote => {
                 self.expected.is_known &= !self.expected.is_open;
                 self.expected.can_stay = Some(name);
+                self.expected.last_arrival = self.ms;
                 return;
             }
             Origin::Own if name.is_empty() => return,
+            Origin::Own if self.gates.outgoing == Gate::Open => {
+                self.expected.offered.insert(name.clone());
+            }
             // Our write takes its place at once.
             Origin::Local if name == "lost" => return,
             Origin::Local if self.gates.outgoing == Gate::Open => {
@@ -222,15 +233,20 @@ impl World {
 
     /// PasteGate writes over the copy that it expects.
     fn write(&mut self, content: Snapshot) -> Result<Written, Error> {
-        if std::mem::take(&mut self.copy_in_the_gap) {
+        let is_raced = std::mem::take(&mut self.copy_in_the_gap);
+        if is_raced {
             self.put(Origin::Local, text("lost"));
         }
-        if let Some((origin, copy)) = self.copy_inside_the_write.take() {
+        // From another device only through an open gate.
+        let is_open = self.gates.incoming == Gate::Open;
+        let inside = self.copy_inside_the_write.take();
+        if let Some((origin, copy)) = inside.filter(|(from, _)| is_open || *from != Origin::Remote)
+        {
             self.put(Origin::Own, Snapshot::new(Vec::new()));
             self.was_refused = true;
             self.put(origin, copy);
-            // Nothing of what was there before the write comes back.
-            self.expected.is_known &= origin != Origin::Remote;
+            // Two copies in one write: the lost one was the last of the user.
+            self.expected.is_known &= !(is_raced && origin == Origin::Remote);
             return Err(Error::Changed);
         }
         if std::mem::take(&mut self.refuses) {
@@ -257,6 +273,7 @@ impl World {
             },
             types: types.map(|(name, _)| name.to_owned()).collect(),
             after_own: self.after_own,
+            after_clear: self.after_clear,
         }
     }
 
@@ -626,6 +643,7 @@ impl Test {
             world.origin = Origin::Local;
         }
         world.after_own = false;
+        world.after_clear = false;
     }
 
     fn send(&mut self, message: Message) {
@@ -2339,7 +2357,8 @@ fn a_write_that_macos_refused_did_not_land() {
         assert!(test.status().notice.unwrap().contains("not delivered"));
         test.phone_copies("incoming");
         test.run(2_000);
-        assert_eq!(test.on_mac(), "", "it never came, {done_waits}");
+        // The allowed one never came, so the copy that made room for it is back.
+        assert_eq!(test.on_mac(), "before", "{done_waits}");
 
         let mut test = Test::new("ask", "manual");
         test.copy("mine");
@@ -3445,18 +3464,17 @@ fn a_copy_inside_our_write_never_leaks_and_never_brings_back_a_wrong_one() {
                     "{case}"
                 );
                 // The user's own copy stays, also after the next arrival. An
-                // arrival goes, and here the clipboard may be empty.
-                let right: &[&str] = match origin {
-                    Origin::Local => &["newer"],
-                    _ => &["", "mine"],
+                // arrival goes, and what our write took away comes back.
+                let right = match origin {
+                    Origin::Local => "newer",
+                    _ => "mine",
                 };
                 for name in ["", "another"] {
                     if !name.is_empty() {
                         test.phone_copies(name);
                         test.run(5_000);
                     }
-                    let found = test.on_mac();
-                    assert!(right.contains(&found.as_str()), "{case}: {found:?}");
+                    assert_eq!(test.on_mac(), right, "{case}, {name:?}");
                 }
                 let world = test.world.borrow();
                 for name in ["incoming", "another"] {
@@ -3495,9 +3513,10 @@ struct Story {
     dice: Dice,
     log: Vec<String>,
     policies: [Policy; 2],
-    last_arrival: u64,
     /// Outgoing copies only wait for the policy, and nothing disturbs a write.
     is_plain: bool,
+    /// The user or a policy let copies out at some time.
+    lets_out: bool,
 }
 
 impl Story {
@@ -3510,8 +3529,8 @@ impl Story {
             dice,
             log: vec![format!("story {number}: {incoming:?} {outgoing:?}")],
             policies: [incoming, outgoing],
-            last_arrival: 0,
             is_plain: true,
+            lets_out: matches!(outgoing, Policy::Always | Policy::Delay),
         }
     }
 
@@ -3532,7 +3551,7 @@ impl Story {
     fn step(&mut self, number: usize) {
         let ms = self.test.world.borrow().ms;
         let what = self.dice.roll(28);
-        let is_time = ms - self.last_arrival >= CHANGES_OFFER_EVERY;
+        let is_time = ms - self.test.world.borrow().expected.last_arrival >= CHANGES_OFFER_EVERY;
         let shared = self.test.world.clone();
         let mut text_of = String::new();
         match what {
@@ -3542,7 +3561,6 @@ impl Story {
             }
             // A device changes its offer at most once a second.
             6..=11 if is_time => {
-                self.last_arrival = ms;
                 text_of = format!("arrival p{number}");
                 self.arrive(&format!("p{number}"));
             }
@@ -3558,6 +3576,7 @@ impl Story {
             14 | 15 => {
                 text_of = "allow what waits".to_owned();
                 self.is_plain = false;
+                self.lets_out = true;
                 let prompts = shared.borrow().open_prompts.clone();
                 for id in prompts {
                     self.test.send(Message::Allow(id));
@@ -3629,6 +3648,7 @@ impl Story {
                     world.expected.is_known &= world.origin != Origin::Remote;
                 }
                 text_of = format!("policies {:?}", self.policies);
+                self.lets_out |= matches!(self.policies[1], Policy::Always | Policy::Delay);
                 self.test
                     .command(Command::Set {
                         direction: Direction::ALL[side],
@@ -3693,11 +3713,10 @@ impl Story {
         if found != expected.name && !is_let_in && (expected.is_known || !found.is_empty()) {
             return Some(format!("found {found:?}, not {:?}", expected.name));
         }
-        let never = self.policies[1] == Policy::Never && self.is_plain;
-        let leak = world
-            .seen
-            .iter()
-            .find(|name| (name.starts_with('p') || never) && !expected.exposed.contains(*name));
+        // Only a copy made while the gate was open can cross without a yes.
+        let leak = world.seen.iter().find(|name| {
+            (name.starts_with('p') || !self.lets_out) && !expected.exposed.contains(*name)
+        });
         if let Some(name) = leak {
             return Some(format!("{name:?} leaked"));
         }
@@ -3706,7 +3725,7 @@ impl Story {
             let wait = self.test.wait_of(Direction::Outgoing);
             let is_right = match self.policies[1] {
                 Policy::Manual => wait == Some(Wait::Command),
-                Policy::Always | Policy::Delay => world.seen.contains(&found),
+                Policy::Always | Policy::Delay => expected.offered.contains(&found),
                 Policy::Never => wait.is_none(),
                 // The question can be over.
                 Policy::Ask => true,

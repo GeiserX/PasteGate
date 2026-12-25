@@ -611,6 +611,11 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             {
                 self.overtook(over);
             }
+            if change.after_clear {
+                // Our write took away what was there and brought nothing. If
+                // this copy must go too, that goes back.
+                self.same_copy(change.count - 2, change.count - 1);
+            }
         }
     }
 

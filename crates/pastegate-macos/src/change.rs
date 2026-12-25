@@ -87,6 +87,10 @@ pub struct Change {
     /// [`Watcher`](crate::Watcher) can miss that one, when this one came soon
     /// after it. A refused write does not count.
     pub after_own: bool,
+    /// Whether this process cleared the clipboard right before this copy, for a
+    /// write whose content did not get there. So what that write replaced is
+    /// gone, and nobody but this process took it away.
+    pub after_clear: bool,
 }
 
 pub(crate) fn is_remote(types: &[String]) -> bool {
