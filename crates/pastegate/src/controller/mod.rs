@@ -259,8 +259,11 @@ pub struct Controller<M, S> {
     found: isize,
     /// The timed windows, while the file with them could not be written.
     unsaved: Option<PerDirection<Option<Window>>>,
-    /// A local copy whose types are read again soon.
-    settling: Option<(Change, Mono)>,
+    /// When the types of the last local copy are read again.
+    settling: Option<Mono>,
+    /// The change count of the last local copy, and the app in front when it was
+    /// first seen. Another app can be in front at a later look.
+    seen_app: Option<(isize, Option<pastegate_macos::AppId>)>,
     held: PerDirection<Option<Held>>,
     share: Option<Share>,
     /// What is on the clipboard, to put it back after an incoming copy.
@@ -345,6 +348,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             found: isize::MIN,
             unsaved: None,
             settling: None,
+            seen_app: None,
             held: PerDirection::default(),
             share: None,
             earlier: None,
@@ -412,7 +416,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         let idle = self.running.is_none();
         [
             self.wake,
-            self.settling.as_ref().map(|(_, at)| *at),
+            self.settling,
             self.share
                 .as_ref()
                 // Behind a write it waits for the next check or report.
@@ -441,15 +445,11 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             self.check_at = later(now.mono, CHECK_EVERY);
             self.check(now);
         }
-        if self
-            .settling
-            .as_ref()
-            .is_some_and(|(_, at)| *at <= now.mono)
-        {
+        if self.settling.is_some_and(|at| at <= now.mono) {
             if !self.jobs.iter().any(|job| matches!(job, Job::Look)) {
                 self.jobs.push_back(Job::Look);
             }
-            if let Some((_, at)) = &mut self.settling {
+            if let Some(at) = &mut self.settling {
                 // Look again if this one gets lost behind a slow job.
                 *at = later(now.mono, CHECK_EVERY);
             }
@@ -536,7 +536,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
 
     // ---- What is on the clipboard ----
 
-    fn changed(&mut self, now: Now, change: Change) {
+    fn changed(&mut self, now: Now, mut change: Change) {
+        self.keep_first_app(&mut change);
         if change.count <= self.last.count {
             return;
         }
@@ -566,8 +567,21 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 self.arrived(now, change);
             }
             Origin::Local => {
-                self.settling = Some((change, later(now.mono, SETTLE)));
+                self.settling = Some(later(now.mono, SETTLE));
             }
+        }
+    }
+
+    /// A local copy belongs to the app that was in front when it was first seen,
+    /// also when it is decided only after a pause.
+    fn keep_first_app(&mut self, change: &mut Change) {
+        if change.origin != Origin::Local {
+            return;
+        }
+        match &self.seen_app {
+            Some((count, app)) if *count == change.count => change.source_app.clone_from(app),
+            Some((count, _)) if *count > change.count => {}
+            _ => self.seen_app = Some((change.count, change.source_app.clone())),
         }
     }
 
@@ -625,6 +639,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     }
 
     fn looked(&mut self, now: Now, mut change: Change) {
+        self.keep_first_app(&mut change);
         if change.count > self.last.count {
             return self.changed(now, change);
         }
@@ -636,10 +651,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         if self.state != State::Running {
             return;
         }
-        if let Some((seen, _)) = self.settling.take() {
-            // The app in front may be another one by now.
-            change.source_app = seen.source_app;
-        }
+        self.settling = None;
         match change.origin {
             Origin::Own => self.read_again(),
             Origin::Remote => {
@@ -985,6 +997,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     /// Somebody made a copy while the outgoing gate was open for another one.
     /// Taking it back ends the offer, but a device that read it keeps it.
     fn exposed(&mut self, now: Now, mut change: Change, withdrawn: Result<Withdrawal, Error>) {
+        self.keep_first_app(&mut change);
         // The share wrote before that copy, or it never will.
         self.write = None;
         self.overtake();
