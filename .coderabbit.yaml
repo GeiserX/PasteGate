@@ -1,0 +1,63 @@
+language: "en-US"
+tone_instructions: "Be direct and concise. No fluff."
+
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  collapse_walkthrough: true
+  poem: false
+  sequence_diagrams: false
+  suggested_reviewers: false
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT REVIEW"
+  path_filters:
+    - "!target/**"
+    - "!docs/images/**"
+  path_instructions:
+    - path: "crates/pastegate-core/**"
+      instructions: |
+        No macOS calls and no unsafe code here. Every doubt closes a direction: a missing fact holds the copy, and
+        an invalid configuration never opens anything. Flag any path that lets a copy cross without a decision.
+    - path: "crates/pastegate-macos/**"
+      instructions: |
+        Every clipboard access takes the shared lock. A gate that opens must close again on every path, errors included.
+        Each unsafe block has a SAFETY comment that is true.
+    - path: "crates/pastegate/**"
+      instructions: |
+        Logs hold the kind, the size and the decision, never clipboard contents or the source app. No network connections.
+        AppKit runs on the main thread only.
+    - path: "docs/DESIGN.md"
+      instructions: |
+        This is the design the code follows. A change of behaviour changes this file in the same pull request.
+    - path: ".github/workflows/**"
+      instructions: |
+        Actions are pinned to a commit SHA. The job ci-ok is the one required check, so a new job in ci.yml must be in its
+        needs list and in the results it compares. Other workflows, such as stale.yml, are exempt.
+  tools:
+    gitleaks:
+      enabled: true
+    actionlint:
+      enabled: true
+    yamllint:
+      enabled: true
+    markdownlint:
+      enabled: true
+    shellcheck:
+      enabled: true
+    clippy:
+      enabled: true
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  learnings:
+    scope: "local"
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
