@@ -205,7 +205,10 @@ A menu item is about the copy that the menu showed. If a newer copy came while t
 
 `check` tells what it really knows. That a gate is closed means that the setting is there and that this macOS knows its name. Only a copy to another device shows that the gate works, and `check` says so.
 
+## Signature
+
+The release workflow signs the app with a Developer ID, and Apple notarizes it. `scripts/build-app.sh` alone signs ad hoc, so macOS can ask again for permissions after each build of your own.
+
 ## Not there yet
 
 - Hotkeys and a strict incoming mode, which closes the incoming gate until the user opens it. Both need new keys in the configuration.
-- A Developer ID signature. The build script signs ad hoc, so macOS can ask again for permissions after each new build.
