@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "pgate",
+  "project_id": "a292f805-ddc9-4eca-ada4-90a03e3fc84a"
+}
