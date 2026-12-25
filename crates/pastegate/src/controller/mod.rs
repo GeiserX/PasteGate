@@ -419,12 +419,13 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             self.settling,
             self.share
                 .as_ref()
-                // Behind a write it waits for the next check or report.
-                .filter(|_| idle && self.write.is_none())
+                // Behind a write or a delivery it waits for the next check or
+                // report.
+                .filter(|_| idle && self.write.is_none() && self.jobs.is_empty())
                 .map(|_| later(self.last.at, SHARE_AFTER)),
             self.stuck
                 .as_ref()
-                .filter(|_| idle)
+                .filter(|_| idle && !self.is_delivering())
                 .map(|stuck| stuck.retry_at),
             self.restore_at,
             Some(self.check_at),
@@ -433,6 +434,12 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         .flatten()
         .min()
         .unwrap_or(self.check_at)
+    }
+
+    /// Whether an item that the user let in can still land. It goes over the copy
+    /// of the arrival, so a put-back over the same copy could take its place.
+    fn is_delivering(&self) -> bool {
+        matches!(&self.write, Some(write) if matches!(write.what, Writing::Delivery(_)))
     }
 
     /// Everything that depends on the time or on an earlier step.
@@ -455,6 +462,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             }
         }
         if self.running.is_none()
+            && !self.is_delivering()
             && let Some(stuck) = self.stuck.take_if(|stuck| stuck.retry_at <= now.mono)
         {
             // It was read or refused at the first try, so now it only has to go.
@@ -546,6 +554,10 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         self.last.count = change.count;
         self.last.at = now.mono;
         self.settling = None;
+        if let Some(stuck) = &self.stuck {
+            let count = stuck.arrival.count;
+            self.overtook(count);
+        }
         self.removal_is_over();
         self.observe(now, &change);
         if change.origin == Origin::Own {
@@ -591,7 +603,14 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         if change.origin == Origin::Own {
             self.landed(now, change.count, is_empty);
         } else {
-            self.write.take_if(|write| change.count > write.over);
+            let write = self.write.take_if(|write| change.count > write.over);
+            if let Some(Write {
+                over,
+                what: Writing::PutBack,
+            }) = write
+            {
+                self.overtook(over);
+            }
         }
     }
 
@@ -653,6 +672,12 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             }
             Origin::Local => self.copied(now, change),
         }
+    }
+
+    /// A newer copy replaced this arrival before PasteGate took it off. If that
+    /// one must go too, the same content goes back.
+    fn overtook(&mut self, arrival: isize) {
+        self.same_copy(arrival - 1, arrival);
     }
 
     /// The incoming copy that must go is no longer on the clipboard.
@@ -763,17 +788,19 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             }
             Outcome::Shared(ShareReport { written, exposed }) => {
                 match &written {
-                    Ok(written) => {
-                        self.wrote(now, written.count);
-                        if let Some(Running::Share(over)) = running {
-                            // Also when the next copy was reported before this.
-                            self.same_copy(over, written.count);
-                        }
-                    }
+                    Ok(written) => self.wrote(now, written.count),
                     Err(Error::Changed) => {}
                     Err(error) => {
                         self.notice = Some(format!("The copy was not shared: {}.", why(error)));
                     }
+                }
+                if let Some(Running::Share(over)) = running
+                    && exposed.is_none()
+                    && let Some(count) = self.last_own()
+                {
+                    // The job took nothing back, so this write is the share,
+                    // also when the job gave up on it or an arrival came first.
+                    self.same_copy(over, count);
                 }
                 if let Some(exposed) = exposed {
                     self.exposed(now, exposed.change, exposed.withdrawn);
@@ -835,6 +862,17 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 }
             }
         }
+    }
+
+    /// Our last write, if only an arrival that still has to go came after it.
+    fn last_own(&self) -> Option<isize> {
+        if self.last.origin == Some(Origin::Own) {
+            return Some(self.last.count);
+        }
+        self.jobs.iter().find_map(|job| match job {
+            Job::TakeOff { arrival, .. } if arrival.after_own => Some(arrival.count - 1),
+            _ => None,
+        })
     }
 
     /// PasteGate itself changed the clipboard.
@@ -911,8 +949,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 self.removal_is_over();
             }
             Ok(PutBack::NewerCopy) => {
-                // If that one must go too, the same content goes back.
-                self.same_copy(arrival.count - 1, arrival.count);
+                self.overtook(arrival.count);
                 self.removal_is_over();
             }
             Err(Error::WriteStillRunning) => {

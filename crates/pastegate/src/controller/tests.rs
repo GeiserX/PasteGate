@@ -61,6 +61,9 @@ struct World {
     /// Another app copies in the few microseconds between the last check of the
     /// next write and the write itself.
     copy_in_the_gap: bool,
+    /// Another device or app copies between the two steps of the next write, so
+    /// after it was cleared and before the content came.
+    copy_inside_the_write: Option<(Origin, Snapshot)>,
     /// macOS clears the clipboard for the next write, and then refuses it.
     refuses: bool,
     was_refused: bool,
@@ -88,6 +91,8 @@ struct World {
     reads: usize,
     news: VecDeque<Message>,
     reported: isize,
+    /// What the user has to find there: the last copy made here or let in.
+    expected: Expected,
     prompts: Vec<Prompt>,
     open_prompts: BTreeSet<ItemId>,
     status: Option<Status>,
@@ -96,6 +101,20 @@ struct World {
 }
 
 type Shared = Rc<RefCell<World>>;
+
+#[derive(Debug, Default)]
+struct Expected {
+    name: String,
+    /// PasteGate has the content.
+    is_known: bool,
+    /// The policy lets arrivals in, or did so for a while.
+    is_open: bool,
+    /// Then the last arrival can still be there.
+    can_stay: Option<String>,
+    /// Copies that were made while the outgoing gate was open.
+    exposed: BTreeSet<String>,
+    log: Vec<String>,
+}
 
 fn text(name: &str) -> Snapshot {
     Snapshot::new(vec![Content::new().with(TEXT, name)])
@@ -138,6 +157,7 @@ impl World {
             writes_full: false,
             shared: None,
             copy_in_the_gap: false,
+            copy_inside_the_write: None,
             refuses: false,
             was_refused: false,
             withdrawal: None,
@@ -155,6 +175,7 @@ impl World {
             reads: 0,
             news: VecDeque::new(),
             reported: 0,
+            expected: Expected::default(),
             prompts: Vec::new(),
             open_prompts: BTreeSet::new(),
             status: None,
@@ -168,8 +189,35 @@ impl World {
         self.after_own = self.origin == Origin::Own && !std::mem::take(&mut self.was_refused);
         self.origin = origin;
         self.content = content;
+        self.expect();
         self.changed_before = std::mem::replace(&mut self.changed_at, self.ms);
         self.count
+    }
+
+    /// Notes what a new copy means for the user.
+    fn expect(&mut self) {
+        let name = self.content.text().unwrap_or_default().to_owned();
+        let line = format!("{} #{} {:?} {name:?}", self.ms, self.count, self.origin);
+        self.expected.log.push(line);
+        match self.origin {
+            Origin::Remote => {
+                self.expected.is_known &= !self.expected.is_open;
+                self.expected.can_stay = Some(name);
+                return;
+            }
+            Origin::Own if name.is_empty() => return,
+            // Our write takes its place at once.
+            Origin::Local if name == "lost" => return,
+            Origin::Local if self.gates.outgoing == Gate::Open => {
+                self.expected.exposed.insert(name.clone());
+            }
+            _ => {}
+        }
+        self.expected.can_stay = None;
+        if self.expected.name != name {
+            self.expected.is_known = self.origin == Origin::Own;
+            self.expected.name = name;
+        }
     }
 
     /// PasteGate writes over the copy that it expects.
@@ -177,9 +225,18 @@ impl World {
         if std::mem::take(&mut self.copy_in_the_gap) {
             self.put(Origin::Local, text("lost"));
         }
+        if let Some((origin, copy)) = self.copy_inside_the_write.take() {
+            self.put(Origin::Own, Snapshot::new(Vec::new()));
+            self.was_refused = true;
+            self.put(origin, copy);
+            // Nothing of what was there before the write comes back.
+            self.expected.is_known &= origin != Origin::Remote;
+            return Err(Error::Changed);
+        }
         if std::mem::take(&mut self.refuses) {
             self.put(Origin::Own, Snapshot::new(Vec::new()));
             self.was_refused = true;
+            self.expected.is_known = false;
             return Err(Error::WriteRefused);
         }
         let count = self.put(Origin::Own, content);
@@ -324,7 +381,10 @@ impl World {
                 Outcome::Read(count, Err(Error::AccessDenied))
             }
             Job::Read(count) if count != self.count => Outcome::Read(count, Err(Error::Changed)),
-            Job::Read(count) => Outcome::Read(count, Ok(self.content.clone())),
+            Job::Read(count) => {
+                self.expected.is_known |= self.content.text() == Some(&self.expected.name);
+                Outcome::Read(count, Ok(self.content.clone()))
+            }
             Job::TakeOff {
                 arrival,
                 earlier,
@@ -3203,4 +3263,516 @@ fn the_state_never_holds_the_content_or_the_app() {
     test.send(Message::Preview(id, reply));
     let preview = receiver.try_recv().unwrap().unwrap();
     assert_eq!(preview.text(), Some("content-1"));
+}
+
+/// Takes every arrival off again, but cannot start a write.
+fn stuck_arrival(outgoing: &str) -> Test {
+    let mut test = Test::new("ask", outgoing);
+    test.copy("mine");
+    test.run(5_000);
+    test.world.borrow_mut().writes_full = true;
+    test.phone_copies("incoming");
+    test.run(300);
+    assert_eq!(test.on_mac(), "incoming", "it is stuck");
+    test
+}
+
+#[test]
+fn a_newer_arrival_over_a_stuck_one_keeps_the_earlier_copy() {
+    let mut test = stuck_arrival("never");
+    test.world.borrow_mut().writes_full = false;
+    test.phone_copies("another");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "mine");
+
+    // Also when the user let the stuck one in, and that failed as well.
+    let mut test = stuck_arrival("never");
+    test.send(Message::Allow(test.last_prompt().id));
+    test.run(100);
+    assert!(!test.waits_for_a_write(), "the delivery failed");
+    test.world.borrow_mut().writes_full = false;
+    test.phone_copies("another");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "mine");
+}
+
+#[test]
+fn a_newer_arrival_during_a_late_put_back_keeps_the_earlier_copy() {
+    let mut test = Test::new("ask", "never");
+    test.copy("mine");
+    test.run(1_000);
+    test.world.borrow_mut().put_back_waits = Some(5_000);
+    test.phone_copies("incoming");
+    test.run(2_000);
+    test.phone_copies("another");
+    test.run(8_000);
+    assert_eq!(test.on_mac(), "mine");
+}
+
+#[test]
+fn the_removal_of_a_stuck_arrival_does_not_race_its_delivery() {
+    let mut test = stuck_arrival("never");
+    // The user lets it in, and macOS makes that write wait.
+    test.world.borrow_mut().writes_full = false;
+    test.world.borrow_mut().late_delivery = Some(5_000);
+    test.send(Message::Allow(test.last_prompt().id));
+    // Nothing else writes over it meanwhile.
+    test.run(4_500);
+    assert_eq!(test.world.borrow().count, 9, "no other write");
+    test.run(3_000);
+    assert_eq!(test.on_mac(), "incoming", "the user let it in");
+    test.phone_copies("another");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "incoming");
+}
+
+#[test]
+fn a_share_behind_a_delivery_that_cannot_start_does_not_spin() {
+    // `run` fails when the controller wants a call for a time that is over.
+    let mut test = Test::new("manual", "always");
+    test.phone_copies("incoming");
+    test.run(1_000);
+    test.world.borrow_mut().put_back_waits = Some(9_000);
+    test.phone_copies("late");
+    test.run(4_000);
+    // This ends the late put-back, but macOS still waits with it.
+    test.copy("mine");
+    test.run(1_500);
+    test.command(Command::Accept { copy: None }).unwrap();
+    test.run(2_000);
+    assert_eq!(test.on_mac(), "mine", "the delivery waits");
+    test.run(8_000);
+    assert_eq!(test.on_mac(), "late");
+}
+
+#[test]
+fn a_share_that_timed_out_and_was_raced_keeps_the_shared_copy() {
+    // The share lands 100 ms before its job gives up, over a copy that another
+    // app made in the last moment. Then an item arrives.
+    for done_waits in [0, 600] {
+        for arrives in [2_950, 3_050, 3_500, 4_000] {
+            let mut test = Test::new("ask", "always");
+            test.world.borrow_mut().share_waits = Some(2_900);
+            test.world.borrow_mut().copy_in_the_gap = true;
+            test.world.borrow_mut().done_waits = done_waits;
+            test.copy("mine");
+            while test.gates().1 == Gate::Closed {
+                test.run(STEP);
+            }
+            test.run(arrives);
+            assert_eq!(test.on_mac(), "mine", "the share landed");
+            for name in ["incoming", "another"] {
+                test.phone_copies(name);
+                test.run(2_000);
+                let found = test.on_mac();
+                assert_eq!(found, "mine", "{name}, {done_waits}, {arrives}");
+            }
+            assert!(!test.seen("incoming") && !test.seen("another"));
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_nobody_saw_during_a_share_does_not_bring_the_shared_one_back() {
+    for done_waits in [0, 600] {
+        let mut test = Test::new("ask", "always");
+        test.world.borrow_mut().done_waits = done_waits;
+        test.copy("mine");
+        while test.gates().1 == Gate::Closed {
+            test.run(STEP);
+        }
+        test.copy("unseen");
+        test.phone_copies("incoming");
+        test.run(4_000);
+        assert_eq!(test.on_mac(), "", "the older copy is not the last one");
+    }
+}
+
+#[test]
+fn a_raced_share_that_timed_out_is_known_before_the_next_write() {
+    // An allowed item cannot be delivered after it, and that must not hide
+    // where the shared copy is.
+    let mut test = Test::new("manual", "always");
+    test.phone_copies("incoming");
+    test.run(1_000);
+    test.copy("mine");
+    test.world.borrow_mut().share_waits = Some(2_900);
+    test.world.borrow_mut().copy_in_the_gap = true;
+    while test.gates().1 == Gate::Closed {
+        test.run(STEP);
+    }
+    test.command(Command::Accept { copy: None }).unwrap();
+    test.world.borrow_mut().writes_full = true;
+    test.run(4_000);
+    assert_eq!(test.wait_of(Direction::Incoming), None, "it failed");
+    test.world.borrow_mut().writes_full = false;
+    test.phone_copies("another");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "mine");
+}
+
+/// macOS clears the clipboard and takes the content in two steps, and nobody can
+/// join them. So the copy that comes between them stays, and ours is refused.
+#[test]
+fn a_copy_inside_our_write_never_leaks_and_never_brings_back_a_wrong_one() {
+    for write in ["put-back", "share", "delivery"] {
+        for origin in [Origin::Local, Origin::Remote] {
+            for done_waits in [0, 300, 1_000] {
+                let case = format!("{write}, {origin:?}, {done_waits}");
+                let outgoing = if write == "share" { "always" } else { "never" };
+                let mut test = Test::new("ask", outgoing);
+                test.world.borrow_mut().done_waits = done_waits;
+                let copy = match origin {
+                    Origin::Local => text("newer"),
+                    _ => marked("newer", REMOTE),
+                };
+                test.copy("mine");
+                if write != "share" {
+                    test.run(3_000);
+                    test.phone_copies("incoming");
+                }
+                if write == "delivery" {
+                    test.run(3_000);
+                }
+                // The first write from now on.
+                test.world.borrow_mut().copy_inside_the_write = Some((origin, copy));
+                if write == "delivery" {
+                    test.send(Message::Allow(test.last_prompt().id));
+                }
+                test.run(9_000);
+                assert!(
+                    test.world.borrow().copy_inside_the_write.is_none(),
+                    "{case}"
+                );
+                // The user's own copy stays, also after the next arrival. An
+                // arrival goes, and here the clipboard may be empty.
+                let right: &[&str] = match origin {
+                    Origin::Local => &["newer"],
+                    _ => &["", "mine"],
+                };
+                for name in ["", "another"] {
+                    if !name.is_empty() {
+                        test.phone_copies(name);
+                        test.run(5_000);
+                    }
+                    let found = test.on_mac();
+                    assert!(right.contains(&found.as_str()), "{case}: {found:?}");
+                }
+                let world = test.world.borrow();
+                for name in ["incoming", "another"] {
+                    assert!(!world.seen.contains(name), "{case}: {name} leaked");
+                }
+                // Only a copy made while the gate is open for a share can cross.
+                if write != "share" || origin == Origin::Remote {
+                    assert!(!world.seen.contains("newer"), "{case}");
+                }
+                assert_eq!(world.gates.outgoing, Gate::Closed);
+            }
+        }
+    }
+}
+
+// ---- Any order of events ----
+
+/// A small generator, so the number of a story repeats it.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) as usize % sides
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.roll(from.len())]
+    }
+}
+
+struct Story {
+    test: Test,
+    dice: Dice,
+    log: Vec<String>,
+    policies: [Policy; 2],
+    last_arrival: u64,
+    /// Outgoing copies only wait for the policy, and nothing disturbs a write.
+    is_plain: bool,
+}
+
+impl Story {
+    fn new(number: u64) -> Self {
+        let mut dice = Dice(number.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let incoming = dice.pick(&[Policy::Ask, Policy::Manual, Policy::Delay, Policy::Never]);
+        let outgoing = dice.pick(&POLICIES);
+        Self {
+            test: Test::new(incoming.as_str(), outgoing.as_str()),
+            dice,
+            log: vec![format!("story {number}: {incoming:?} {outgoing:?}")],
+            policies: [incoming, outgoing],
+            last_arrival: 0,
+            is_plain: true,
+        }
+    }
+
+    fn arrive(&mut self, name: &str) {
+        let count = self.test.world.borrow().count;
+        self.test.phone_copies(name);
+        let is_running = self.test.status().state == State::Running;
+        let mut world = self.test.world.borrow_mut();
+        if world.count == count {
+            return;
+        }
+        if !is_running {
+            // It stays for now, so what was there before is over.
+            world.expected.is_known = false;
+        }
+    }
+
+    fn step(&mut self, number: usize) {
+        let ms = self.test.world.borrow().ms;
+        let what = self.dice.roll(28);
+        let is_time = ms - self.last_arrival >= CHANGES_OFFER_EVERY;
+        let shared = self.test.world.clone();
+        let mut text_of = String::new();
+        match what {
+            0..=5 => {
+                text_of = format!("copy u{number}");
+                self.test.copy(&format!("u{number}"));
+            }
+            // A device changes its offer at most once a second.
+            6..=11 if is_time => {
+                self.last_arrival = ms;
+                text_of = format!("arrival p{number}");
+                self.arrive(&format!("p{number}"));
+            }
+            12 => {
+                text_of = "pause".to_owned();
+                self.is_plain = false;
+                let _ = self.test.command(Command::Pause);
+            }
+            13 => {
+                text_of = "resume".to_owned();
+                let _ = self.test.command(Command::Resume);
+            }
+            14 | 15 => {
+                text_of = "allow what waits".to_owned();
+                self.is_plain = false;
+                let prompts = shared.borrow().open_prompts.clone();
+                for id in prompts {
+                    self.test.send(Message::Allow(id));
+                }
+                let _ = self.test.command(Command::Accept { copy: None });
+                let _ = self.test.command(Command::Share { copy: None });
+            }
+            16 => {
+                shared.borrow_mut().done_waits = self.dice.pick(&[0, 50, 300, 1_000]);
+                text_of = format!("jobs report after {}", shared.borrow().done_waits);
+            }
+            17 => {
+                text_of = "a copy before the next write".to_owned();
+                shared.borrow_mut().copy_in_the_gap = true;
+            }
+            18 => {
+                let is_local = self.dice.roll(2) == 0 || self.policies[0] == Policy::Never;
+                let copy = if is_local {
+                    (Origin::Local, text(&format!("u{number}")))
+                } else {
+                    (Origin::Remote, marked(&format!("p{number}"), REMOTE))
+                };
+                self.is_plain = false;
+                text_of = format!("a copy {number} inside the next write, {:?}", copy.0);
+                shared.borrow_mut().copy_inside_the_write = Some(copy);
+            }
+            19 | 20 => {
+                let wait = Some(500 + self.dice.roll(60) as u64 * 100);
+                self.is_plain = false;
+                let mut world = shared.borrow_mut();
+                let which = self
+                    .dice
+                    .pick(&["put-back", "share", "delivery", "withdrawal"]);
+                match which {
+                    "put-back" => world.put_back_waits = wait,
+                    "share" => world.share_waits = wait,
+                    "delivery" => world.late_delivery = wait,
+                    _ => world.withdrawal_waits = wait,
+                }
+                world.lands_after_a_question = self.dice.roll(8) == 0;
+                text_of = format!("the next {which} waits {wait:?}");
+            }
+            21 => {
+                shared.borrow_mut().download = self.dice.pick(&[50, 1_000, 3_000]);
+                text_of = format!("a download takes {}", shared.borrow().download);
+            }
+            22 => {
+                self.is_plain = false;
+                let is_full = !shared.borrow().writes_full;
+                shared.borrow_mut().writes_full = is_full;
+                text_of = format!("no room for writes: {is_full}");
+            }
+            23 => {
+                self.is_plain = false;
+                shared.borrow_mut().refuses = true;
+                text_of = "macOS refuses the next write".to_owned();
+            }
+            24 => {
+                text_of = "the user clears the clipboard".to_owned();
+                self.test.copy_content(Snapshot::new(Vec::new()));
+            }
+            25 | 26 => {
+                self.is_plain = false;
+                let side = self.dice.roll(2);
+                self.policies[side] = self.dice.pick(&POLICIES);
+                if self.policies[0] == Policy::Always {
+                    let mut world = shared.borrow_mut();
+                    world.expected.is_open = true;
+                    world.expected.is_known &= world.origin != Origin::Remote;
+                }
+                text_of = format!("policies {:?}", self.policies);
+                self.test
+                    .command(Command::Set {
+                        direction: Direction::ALL[side],
+                        policy: self.policies[side],
+                    })
+                    .unwrap();
+            }
+            27 => {
+                let mut world = shared.borrow_mut();
+                if world.origin == Origin::Local
+                    && let Some(name) = world.content.text().map(str::to_owned)
+                {
+                    text_of = "the app adds a mark".to_owned();
+                    world.content = marked(&name, "org.nspasteboard.AutoGeneratedType");
+                }
+            }
+            _ => {}
+        }
+        if !text_of.is_empty() {
+            self.log.push(format!("{ms} {text_of}"));
+        }
+        let wait = self
+            .dice
+            .pick(&[0, 20, 100, 150, 300, 500, 1_000, 2_100, 4_000]);
+        self.test.run(wait + 10 * self.dice.roll(20) as u64);
+    }
+
+    fn end(&mut self) {
+        {
+            let mut world = self.test.world.borrow_mut();
+            world.writes_full = false;
+            world.refuses = false;
+            world.copy_in_the_gap = false;
+            world.copy_inside_the_write = None;
+            world.put_back_waits = None;
+            world.done_waits = 0;
+            world.download = 50;
+        }
+        if self.dice.roll(4) == 0 {
+            self.log.push("quit".to_owned());
+            self.is_plain = false;
+            // What arrives in a pause, or that nobody saw yet, stays.
+            let mut world = self.test.world.borrow_mut();
+            if world.origin == Origin::Remote {
+                world.expected.is_open = true;
+                world.expected.is_known = false;
+            }
+            drop(world);
+            self.test.send(Message::Quit);
+        } else {
+            let _ = self.test.command(Command::Resume);
+        }
+        self.test.run(20_000);
+    }
+
+    /// What is wrong, if anything.
+    fn check(&self) -> Option<String> {
+        let found = self.test.on_mac();
+        let world = self.test.world.borrow();
+        let expected = &world.expected;
+        let is_let_in = expected.is_open && expected.can_stay.as_ref() == Some(&found);
+        if found != expected.name && !is_let_in && (expected.is_known || !found.is_empty()) {
+            return Some(format!("found {found:?}, not {:?}", expected.name));
+        }
+        let never = self.policies[1] == Policy::Never && self.is_plain;
+        let leak = world
+            .seen
+            .iter()
+            .find(|name| (name.starts_with('p') || never) && !expected.exposed.contains(*name));
+        if let Some(name) = leak {
+            return Some(format!("{name:?} leaked"));
+        }
+        // The decision about the user's copy still counts for it.
+        if self.is_plain && found.starts_with('u') && found == expected.name {
+            let wait = self.test.wait_of(Direction::Outgoing);
+            let is_right = match self.policies[1] {
+                Policy::Manual => wait == Some(Wait::Command),
+                Policy::Always | Policy::Delay => world.seen.contains(&found),
+                Policy::Never => wait.is_none(),
+                // The question can be over.
+                Policy::Ask => true,
+            };
+            if !is_right {
+                return Some(format!("{found:?} was forgotten: {wait:?}"));
+            }
+        }
+        None
+    }
+}
+
+fn play(number: u64) -> Option<String> {
+    let mut story = Story::new(number);
+    for step in 0..story.dice.roll(12) + 3 {
+        story.step(step);
+    }
+    story.end();
+    let mut wrong = story.check();
+    let has_quit = story.test.world.borrow().finished;
+    if wrong.is_none() && !has_quit && story.policies[0] != Policy::Always {
+        // One more, because what goes back then can be wrong too.
+        story.arrive("probe");
+        story.test.run(20_000);
+        wrong = story
+            .check()
+            .map(|wrong| format!("after one more arrival: {wrong}"));
+    }
+    wrong.map(|wrong| {
+        let clipboard = &story.test.world.borrow().expected.log;
+        format!(
+            "{}\n  {}\n{wrong}",
+            story.log.join("\n  "),
+            clipboard.join("\n  ")
+        )
+    })
+}
+
+/// Random stories. After each one, the clipboard has the last copy that the user
+/// made or let in. It may be empty only when PasteGate could not know that copy,
+/// and nothing else may ever be there. For more stories, set `STORIES=30000`.
+#[test]
+fn no_order_of_events_loses_a_copy() {
+    let first: u64 = std::env::var("FROM").map_or(0, |first| first.parse().unwrap());
+    let count: u64 = std::env::var("STORIES").map_or(200, |count| count.parse().unwrap());
+    let play_some = |thread| {
+        (first..first + count)
+            .filter(|number| number % 8 == thread)
+            .filter_map(|number| {
+                std::panic::catch_unwind(|| play(number))
+                    .unwrap_or_else(|_| Some(format!("story {number} panicked")))
+            })
+            .collect::<Vec<_>>()
+    };
+    let wrong: Vec<_> = std::thread::scope(|scope| {
+        let threads = [0, 1, 2, 3, 4, 5, 6, 7].map(|n| scope.spawn(move || play_some(n)));
+        let ended = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap());
+        ended.collect()
+    });
+    let shortest = wrong.iter().min_by_key(|story| story.lines().count());
+    assert!(
+        wrong.is_empty(),
+        "{} are wrong, for example {}",
+        wrong.len(),
+        shortest.unwrap()
+    );
 }

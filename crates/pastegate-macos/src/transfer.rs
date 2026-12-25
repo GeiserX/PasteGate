@@ -212,6 +212,11 @@ impl Clipboard {
 
     /// Takes an incoming item off the clipboard without reading it, for an item
     /// that must not cross. `earlier` is as for [`Clipboard::hold`].
+    ///
+    /// The gap of [`Clipboard::share`] is here as well. A copy made in the few
+    /// microseconds between the last check and our write is lost, and it is not
+    /// reported. One made in the middle of our write stays, and then `earlier`
+    /// is not put back.
     pub fn discard(&self, arrival: &Change, earlier: Option<&Snapshot>) -> Result<PutBack> {
         if arrival.origin != Origin::Remote {
             return Err(Error::NotRemote);
@@ -272,7 +277,9 @@ fn gates_closed(gates: &Gates) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::process::{Command, Stdio};
     use std::time::Instant;
 
     use super::*;
@@ -323,6 +330,50 @@ mod tests {
         clipboard.set_access(Access::Allowed);
         assert!(matches!(put_back, Ok(PutBack::Earlier(_))));
         assert_eq!(content(&clipboard).as_deref(), Some("earlier"));
+    }
+
+    /// Another process copies "newer" as soon as the clipboard changes.
+    fn copy_after_the_next_change(clipboard: &Clipboard) -> std::process::Child {
+        let script = format!(
+            r#"ObjC.import("AppKit");
+            const board = $.NSPasteboard.pasteboardWithName("{}");
+            const before = board.changeCount;
+            const ready = $("ready\n").dataUsingEncoding($.NSUTF8StringEncoding);
+            $.NSFileHandle.fileHandleWithStandardOutput.writeData(ready);
+            for (let i = 0; i < 5000 && board.changeCount == before; i++) delay(0.002);
+            board.clearContents;
+            board.setStringForType("newer", "public.utf8-plain-text");"#,
+            clipboard.pasteboard().name(),
+        );
+        let mut child = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", &script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        let output = child.stdout.as_mut().unwrap();
+        BufReader::new(output).read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n");
+        child
+    }
+
+    #[test]
+    fn a_copy_of_another_process_inside_our_write_stays_as_it_is() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.other_app().write(&remote("incoming")).unwrap();
+        let arrival = clipboard.current();
+        let mut other = copy_after_the_next_change(&clipboard);
+        clipboard.pause_inside_writes(Duration::from_secs(1));
+        // macOS itself refuses our content, because the clipboard is no longer
+        // ours. So nothing old goes over the newer copy or next to it.
+        let put_back = clipboard.discard(&arrival, Some(&text("earlier")));
+        assert!(other.wait().unwrap().success());
+        assert_eq!(put_back, Ok(PutBack::NewerCopy));
+        assert_eq!(clipboard.count(), arrival.count + 2);
+        let now = clipboard.snapshot(clipboard.count(), OPTIONS).unwrap();
+        assert_eq!((now.items().len(), now.text()), (1, Some("newer")));
+        let change = clipboard.current();
+        assert_eq!((change.origin, change.after_own), (Origin::Local, false));
     }
 
     #[test]

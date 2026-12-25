@@ -304,8 +304,16 @@ impl Clipboard {
     }
 
     /// Like [`Clipboard::write`], but only over the copy `expected`. macOS
-    /// cannot check and write in one step, so a copy made between the two is
-    /// lost. That is a few microseconds, unless macOS makes the write wait.
+    /// cannot check and write in one step, and no app can lock the clipboard. So
+    /// every write has a gap. That is a few microseconds, unless macOS makes the
+    /// write wait:
+    ///
+    /// - A copy made between the check and the clearing is lost, and our content
+    ///   is there.
+    /// - A copy made between the clearing and the content stays, because macOS
+    ///   refuses the content of a write that is no longer the last one. The
+    ///   answer is [`Error::Changed`], and what was there before is gone. One
+    ///   more check before the content would only repeat what macOS does.
     pub(crate) fn write_over(
         &self,
         expected: Option<isize>,

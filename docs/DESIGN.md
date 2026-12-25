@@ -169,7 +169,16 @@ Measured between two Macs with macOS 26:
 - Another setting can keep the outgoing gate open, for example a value for this Mac only or a managed profile. It wins over the value that PasteGate writes. Then macOS can offer every copy to the other devices, also under `never`, and PasteGate cannot stop that. It reads each setting back, so it sees this. The icon shows an error, and the menu, `pastegate status` and `pastegate check` say that outgoing copies are NOT protected. PasteGate tries again every second. The way out is to remove the other setting or to switch off Universal Clipboard.
 - If the process is killed in that time, the outgoing gate stays open until the next start.
 - After a kill at any other time, the outgoing gate stays closed until the next start or `pastegate reset`.
-- The clipboard is empty after a removed arrival when the earlier content is not known. That is the case when macOS refuses the read, or when the earlier content came from another device before PasteGate started.
+- macOS cannot check the clipboard and write to it in one step, and no app can lock it. So each write of PasteGate, to share, to put back or to deliver, has a gap. It lasts a few microseconds, and longer when macOS makes the write itself wait. Another copy can come at two moments:
+  - **Between the check and the clearing.** That copy is lost, and PasteGate does not report it. The clipboard has what PasteGate wrote: the shared copy, the earlier one or the allowed one.
+  - **Between the clearing and the content.** macOS then refuses the content of PasteGate, so the newer copy stays as it is. If it came from another device and must not cross, PasteGate takes it off, and the clipboard can be empty after that.
+  - In both cases nothing crosses that was not allowed, except a copy made while the gate is open for a share, as above. A blocked arrival never comes back.
+- The clipboard is empty after a removed arrival when the earlier content is not known:
+  - macOS refused the read.
+  - The arrival replaced a copy before PasteGate read it. PasteGate reads a new copy after about a quarter of a second, and later if it still works on something else.
+  - The earlier content came from another device, and it stayed because of the policy, a timed window, a rule or a pause. PasteGate does not download such an item.
+  - The earlier content came from another device before PasteGate started.
+- The clipboard is also empty when macOS clears it for a write of PasteGate and then refuses the content for no known reason.
 - At a start and after a resume, PasteGate decides about the content on the clipboard. If it came from another device and must not cross, PasteGate removes it.
 - The source app is the app in front at the time of the copy. A copy made by a program in the background gets the wrong name.
 - A file promise, which an app delivers only on this Mac, is not shared.
