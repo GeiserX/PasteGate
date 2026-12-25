@@ -131,8 +131,9 @@ mod mac {
                     format!("{:?}", self.clipboard.write(&picture)?)
                 }
                 ["content"] => {
-                    let content = self.clipboard.snapshot(self.clipboard.count(), options)?;
-                    let origin = self.clipboard.current().origin;
+                    let change = self.clipboard.current();
+                    let content = self.clipboard.snapshot(change.count, options)?;
+                    let origin = change.origin;
                     format!("{origin:?} {:?} {content:?}", content.kind())
                 }
                 ["share", text] => {

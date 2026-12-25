@@ -41,6 +41,14 @@ pub const SHARE_AFTER: Duration = QUIET_TIME;
 pub const SETTLE: Duration = Duration::from_millis(150);
 /// How often the gates and the configuration file are checked.
 const CHECK_EVERY: Duration = Duration::from_secs(1);
+/// A download ends after 30 seconds, and then the write behind it. If one takes
+/// longer than this, macOS hangs, and quitting ends without it. Then the end of
+/// the process also ends the write.
+const LONGEST_WRITE: Duration = Duration::from_secs(45);
+/// How long quitting tries to put a setting back that macOS does not save.
+const LONGEST_RESTORE: Duration = Duration::from_secs(5);
+/// The longest time between two tries to remove an incoming copy.
+const RETRY_AT_LEAST_EVERY: Duration = Duration::from_secs(8);
 /// A possible leak stays in the menu for at least this long.
 const SHOW_LEAK: Duration = Duration::from_secs(60);
 
@@ -48,6 +56,8 @@ const SHOW_LEAK: Duration = Duration::from_secs(60);
 pub trait Mac {
     /// The change count of the clipboard.
     fn count(&self) -> isize;
+    /// Whether a write has not ended yet, also one that its job gave up on.
+    fn is_writing(&self) -> bool;
     /// Whether macOS lets this app read copies of other apps.
     fn access(&self) -> Access;
     /// Reads the gates.
@@ -182,9 +192,18 @@ struct Held {
 /// An outgoing copy that the engine allowed.
 #[derive(Debug, Clone)]
 struct Share {
+    id: ItemId,
     count: isize,
     marks: Marks,
     facts: Item,
+}
+
+/// An incoming copy that must go and is still there, because its removal failed.
+#[derive(Debug, Clone)]
+struct Stuck {
+    arrival: Change,
+    earlier: Option<Snapshot>,
+    retry_at: Mono,
 }
 
 /// The last change of the clipboard.
@@ -222,6 +241,9 @@ pub struct Controller<M, S> {
     earlier: Option<(isize, Snapshot)>,
     /// macOS puts the earlier clipboard back when a download ends.
     late_put_back: bool,
+    stuck: Option<Stuck>,
+    /// How often the removal of the last incoming copy failed.
+    failed_removals: u32,
     jobs: VecDeque<Job>,
     running: Option<Running>,
     wake: Option<Mono>,
@@ -230,6 +252,12 @@ pub struct Controller<M, S> {
     leak_seen: Option<Mono>,
     notice: Option<String>,
     resets: Vec<Reply>,
+    /// While it stops: when the clipboard is quiet long enough.
+    restore_at: Option<Mono>,
+    /// While it stops: since when only an unfinished write holds it up.
+    writing_since: Option<Mono>,
+    /// While it stops: since when macOS does not take a setting back.
+    failing_since: Option<Mono>,
     finished: bool,
     shown: Option<(Status, Settings)>,
 }
@@ -251,6 +279,11 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         let mut created = Ok(());
         if first_run {
             created = ConfigFile::new(&path).create(Preset::default()).map(drop);
+        }
+        if created.is_ok()
+            && let Err(error) = paths.end_first_run()
+        {
+            eprintln!("the end of the first run was not saved: {error}");
         }
         let file = mark_of(&path);
         let loaded = created.and_then(|()| rules::load(&path));
@@ -283,6 +316,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             share: None,
             earlier: None,
             late_put_back: false,
+            stuck: None,
+            failed_removals: 0,
             jobs: VecDeque::new(),
             running: None,
             wake: None,
@@ -291,6 +326,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             leak_seen: None,
             notice: None,
             resets: Vec::new(),
+            restore_at: None,
+            writing_since: None,
+            failing_since: None,
             finished: false,
             shown: None,
         };
@@ -325,16 +363,23 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         self.after(now);
     }
 
-    /// When [`Controller::handle`] wants to be called without a message.
+    /// When [`Controller::handle`] wants to be called without a message. After
+    /// a call this is always later than the time of that call. What waits for a
+    /// job is not here, because the end of the job is a message.
     pub fn next_call(&self) -> Mono {
+        let idle = self.running.is_none();
         [
             self.wake,
             self.settling.as_ref().map(|(_, at)| *at),
             self.share
                 .as_ref()
+                .filter(|_| idle)
                 .map(|_| later(self.last.at, SHARE_AFTER)),
-            matches!(self.state, State::Pausing | State::Quitting)
-                .then(|| later(self.last.at, QUIET)),
+            self.stuck
+                .as_ref()
+                .filter(|_| idle)
+                .map(|stuck| stuck.retry_at),
+            self.restore_at,
             Some(self.check_at),
         ]
         .into_iter()
@@ -357,13 +402,24 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             .settling
             .as_ref()
             .is_some_and(|(_, at)| *at <= now.mono)
-            && !self.jobs.iter().any(|job| matches!(job, Job::Look))
         {
-            self.jobs.push_back(Job::Look);
+            if !self.jobs.iter().any(|job| matches!(job, Job::Look)) {
+                self.jobs.push_back(Job::Look);
+            }
             if let Some((_, at)) = &mut self.settling {
                 // Look again if this one gets lost behind a slow job.
                 *at = later(now.mono, CHECK_EVERY);
             }
+        }
+        if self.running.is_none()
+            && let Some(stuck) = self.stuck.take_if(|stuck| stuck.retry_at <= now.mono)
+        {
+            // It was read or refused at the first try, so now it only has to go.
+            self.jobs.push_front(Job::TakeOff {
+                arrival: stuck.arrival,
+                earlier: stuck.earlier,
+                keep: false,
+            });
         }
         self.finish_suspend(now);
         self.start_job(now);
@@ -409,15 +465,19 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             at: now.mono,
         };
         self.settling = None;
+        self.removal_is_over();
+        if change.origin == Origin::Own {
+            // This also ends while PasteGate pauses.
+            if std::mem::take(&mut self.late_put_back) {
+                self.was_put_back(now, change.count);
+            }
+            return;
+        }
         if self.state != State::Running {
             return;
         }
         match change.origin {
-            Origin::Own => {
-                if std::mem::take(&mut self.late_put_back) {
-                    self.was_put_back(now, change.count);
-                }
-            }
+            Origin::Own => {}
             Origin::Remote => {
                 if self.earlier.as_ref().is_some_and(|(at, _)| *at != before) {
                     self.earlier = None;
@@ -451,13 +511,20 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         }
     }
 
+    /// The incoming copy that must go is no longer on the clipboard.
+    fn removal_is_over(&mut self) {
+        self.stuck = None;
+        self.failed_removals = 0;
+        self.problems.remove(&Topic::Stuck);
+    }
+
     /// A copy from another device is on the clipboard.
     fn arrived(&mut self, now: Now, change: Change) {
         if self.told.replace(change.count) == Some(change.count) {
             return;
         }
         // An allowed item from before is older than this one.
-        self.jobs.retain(|job| !matches!(job, Job::Deliver(_)));
+        self.jobs.retain(|job| !matches!(job, Job::Deliver { .. }));
         self.notice = None;
         let event = self.new_item(Direction::Incoming, &change);
         self.feed_copy(now, event, change);
@@ -520,11 +587,13 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             Outcome::Looked(change) => self.looked(now, change),
             Outcome::Read(count, content) => self.read(now, count, content),
             Outcome::TakenOff {
-                count,
+                arrival,
+                earlier,
                 item,
                 put_back,
             } => {
-                self.taken_off(now, count, put_back);
+                let count = arrival.count;
+                self.taken_off(now, arrival, earlier, put_back);
                 if let Some(item) = item {
                     self.kept(now, count, item);
                 }
@@ -561,28 +630,36 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                         .to_owned(),
                 );
             }
-            Outcome::Delivered(content, written) => match written {
-                Ok(written) => {
-                    self.wrote(now, written.count);
-                    self.drop_outgoing(now);
-                    if self.held.incoming.as_ref().is_some_and(|h| h.released) {
-                        self.held.incoming = None;
+            Outcome::Delivered {
+                count,
+                item,
+                written,
+            } => {
+                // A newer copy can be here by now, and it still waits.
+                self.held
+                    .incoming
+                    .take_if(|held| held.released && held.change.count == count);
+                match written {
+                    Ok(written) => {
+                        self.wrote(now, written.count);
+                        if self.last.count == written.count {
+                            self.drop_outgoing(now);
+                            self.earlier = self.needs_earlier().then_some((written.count, item));
+                        }
                     }
-                    self.earlier = self.needs_earlier().then_some((written.count, content));
+                    Err(Error::WriteStillRunning) => {
+                        self.notice = Some(
+                            "The incoming copy appears when macOS ends a download.".to_owned(),
+                        );
+                    }
+                    Err(error) => {
+                        self.notice = Some(format!(
+                            "The incoming copy was not delivered: {}.",
+                            why(&error)
+                        ));
+                    }
                 }
-                Err(Error::WriteStillRunning) => {
-                    self.held.incoming.take_if(|held| held.released);
-                    self.notice =
-                        Some("The incoming copy appears when macOS ends a download.".to_owned());
-                }
-                Err(error) => {
-                    self.held.incoming.take_if(|held| held.released);
-                    self.notice = Some(format!(
-                        "The incoming copy was not delivered: {}.",
-                        why(&error)
-                    ));
-                }
-            },
+            }
         }
     }
 
@@ -592,7 +669,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             count: self.last.count.max(count),
             at: now.mono,
         };
-        self.told = Some(count);
+        if self.last.count == count {
+            self.told = Some(count);
+        }
     }
 
     fn read(&mut self, now: Now, count: isize, content: Result<Snapshot, Error>) {
@@ -632,16 +711,20 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         self.feed(now, Event::Described { id, item: facts });
     }
 
-    fn taken_off(&mut self, now: Now, count: isize, put_back: Result<PutBack, Error>) {
+    fn taken_off(
+        &mut self,
+        now: Now,
+        arrival: Change,
+        earlier: Option<Snapshot>,
+        put_back: Result<PutBack, Error>,
+    ) {
         match put_back {
             Ok(PutBack::Earlier(written)) => {
                 self.wrote(now, written.count);
                 self.was_put_back(now, written.count);
-                self.problems.remove(&Topic::Stuck);
+                self.removal_is_over();
             }
-            Ok(PutBack::NewerCopy) => {
-                self.problems.remove(&Topic::Stuck);
-            }
+            Ok(PutBack::NewerCopy) => self.removal_is_over(),
             Err(Error::WriteStillRunning) => {
                 self.late_put_back = true;
                 self.notice = Some(
@@ -649,14 +732,18 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 );
             }
             Err(error) => {
-                // It is still there. The engine decides again at the next look.
+                // It is still there, and nothing reports it a second time.
+                let wait = Duration::from_secs(1 << self.failed_removals.min(3));
+                self.failed_removals += 1;
+                self.stuck = Some(Stuck {
+                    arrival,
+                    earlier,
+                    retry_at: later(now.mono, wait.min(RETRY_AT_LEAST_EVERY)),
+                });
                 self.problems.insert(
                     Topic::Stuck,
                     format!("An incoming copy could not be removed: {}.", why(&error)),
                 );
-                if self.last.count == count {
-                    self.earlier = None;
-                }
             }
         }
     }
@@ -692,7 +779,10 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         match item {
             Ok(content) => {
                 if held.released {
-                    self.jobs.push_back(Job::Deliver(content));
+                    self.jobs.push_back(Job::Deliver {
+                        count,
+                        item: content,
+                    });
                     return;
                 }
                 let facts = facts::of_snapshot(&content);
@@ -818,6 +908,11 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 Effect::CancelWake => self.wake = None,
                 Effect::Enforce => {
                     self.state = State::Running;
+                    self.restore_at = None;
+                    self.writing_since = None;
+                    self.failing_since = None;
+                    // The look below decides about it again.
+                    self.removal_is_over();
                     // Before the incoming gate opens, so an arrival is new.
                     self.found = self.mac.count();
                     self.set_gates();
@@ -876,6 +971,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         match direction {
             Direction::Outgoing => {
                 self.share = Some(Share {
+                    id,
                     count: held.change.count,
                     marks: held.change.marks,
                     facts: held.facts,
@@ -892,7 +988,10 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                     *place = Some(held);
                 }
                 Place::Memory(content) => {
-                    self.jobs.push_back(Job::Deliver(content));
+                    self.jobs.push_back(Job::Deliver {
+                        count: held.change.count,
+                        item: content,
+                    });
                     held.place = Place::Leaving;
                     held.released = true;
                     *place = Some(held);
@@ -972,16 +1071,23 @@ impl<M: Mac, S: Screen> Controller<M, S> {
 
     /// Open when at least one incoming copy could be allowed.
     fn incoming_gate(&self) -> Gate {
-        let direction = Direction::Incoming;
-        let open = self.engine.config().is_some_and(|config| {
+        if self.can_cross(Direction::Incoming) {
+            Gate::Open
+        } else {
+            Gate::Closed
+        }
+    }
+
+    /// Whether the policy, a timed window or a rule can let a copy through.
+    fn can_cross(&self, direction: Direction) -> bool {
+        self.engine.config().is_some_and(|config| {
             config.default_policy(direction) != Policy::Never
-                || self.engine.windows().incoming.is_some()
+                || self.engine.windows().get(direction).is_some()
                 || self
                     .rules
                     .iter()
                     .any(|rule| rule.is_for(direction) && rule.policy != Policy::Never)
-        });
-        if open { Gate::Open } else { Gate::Closed }
+        })
     }
 
     /// The file decides about the windows after a restart, so a failure is shown
@@ -1044,14 +1150,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             self.reload(now);
         }
         // Only a policy that looks at content needs the permission.
-        let reads = self.needs_earlier()
-            || self.engine.config().is_some_and(|config| {
-                config.default_policy(Direction::Outgoing) != Policy::Never
-                    || self.engine.windows().outgoing.is_some()
-                    || self.rules.iter().any(|rule| {
-                        rule.is_for(Direction::Outgoing) && rule.policy != Policy::Never
-                    })
-            });
+        let reads = self.needs_earlier() || self.can_cross(Direction::Outgoing);
         if reads
             && self.state == State::Running
             && matches!(self.mac.access(), Access::Denied | Access::Prompts)
@@ -1083,17 +1182,31 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         }
     }
 
+    /// Whether something still has to happen on the clipboard. The content from
+    /// before an incoming copy is only in memory. And if it came back after the
+    /// outgoing gate opened, macOS would offer it to the other devices.
+    fn is_busy(&mut self, now: Now) -> bool {
+        if self.running.is_some() || !self.jobs.is_empty() {
+            return true;
+        }
+        if !self.mac.is_writing() && self.stuck.is_none() {
+            self.writing_since = None;
+            return false;
+        }
+        let since = *self.writing_since.get_or_insert(now.mono);
+        self.state != State::Quitting || now.mono < later(since, LONGEST_WRITE)
+    }
+
     /// Puts the settings back when no copy can leak by it: the last one is old
     /// enough, and nothing is left to do on the clipboard.
     fn finish_suspend(&mut self, now: Now) {
+        self.restore_at = None;
         match self.state {
             State::Running => return,
             State::Paused => {}
             State::Pausing | State::Quitting => {
-                if self.finished {
-                    return;
-                }
-                if self.running.is_some() || !self.jobs.is_empty() {
+                // This comes before the count, so the count knows every write.
+                if self.finished || self.is_busy(now) {
                     return;
                 }
                 let count = self.mac.count();
@@ -1103,7 +1216,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                         at: now.mono,
                     };
                 }
-                if now.mono < later(self.last.at, QUIET) {
+                let quiet = later(self.last.at, QUIET);
+                if now.mono < quiet {
+                    self.restore_at = Some(quiet);
                     return;
                 }
                 let result = Direction::ALL
@@ -1115,13 +1230,22 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                     let closed = self.mac.set_gate(Direction::Outgoing, Gate::Closed);
                     self.note_gate(closed);
                     self.last.at = now.mono;
+                    self.restore_at = Some(later(now.mono, QUIET));
                     return;
                 }
+                let restored = result.is_ok();
                 self.note_gate(result);
+                if restored {
+                    self.failing_since = None;
+                }
+                // Each check tries a setting again that is not back yet.
+                let since = (!restored).then(|| *self.failing_since.get_or_insert(now.mono));
                 if self.state == State::Quitting {
-                    self.finished = true;
-                    self.screen.finished();
-                } else {
+                    if since.is_none_or(|since| now.mono >= later(since, LONGEST_RESTORE)) {
+                        self.finished = true;
+                        self.screen.finished();
+                    }
+                } else if restored {
                     self.state = State::Paused;
                 }
             }
@@ -1168,18 +1292,24 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 }
                 Ok("the timed window is over".to_owned())
             }
-            Command::Share => self.release(now, Direction::Outgoing),
-            Command::Accept => self.release(now, Direction::Incoming),
-            Command::Cancel { direction } => {
+            Command::Share { copy } => self.release(now, Direction::Outgoing, copy),
+            Command::Accept { copy } => self.release(now, Direction::Incoming, copy),
+            Command::Cancel { direction, copy } => {
+                let is_meant = |id: ItemId| copy.is_none_or(|copy| copy == id.number());
                 let mut cancelled = false;
                 for direction in some_or_both(direction) {
-                    if direction == Direction::Outgoing && self.share.take().is_some() {
+                    if direction == Direction::Outgoing
+                        && self.share.take_if(|share| is_meant(share.id)).is_some()
+                    {
                         cancelled = true;
                     }
                     let place = slot(&mut self.held, direction);
+                    if !place.as_ref().is_some_and(|held| is_meant(held.id)) {
+                        continue;
+                    }
                     if place.take_if(|held| held.released).is_some() {
                         // Allowed, but not on the clipboard yet.
-                        self.jobs.retain(|job| !matches!(job, Job::Deliver(_)));
+                        self.jobs.retain(|job| !matches!(job, Job::Deliver { .. }));
                         cancelled = true;
                     } else if let Some(id) = place.as_ref().map(|held| held.id) {
                         self.feed(now, Event::Reject(id));
@@ -1206,7 +1336,29 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         }
     }
 
-    fn release(&mut self, now: Now, direction: Direction) -> Result<String, String> {
+    /// `copy` is the one that the user saw. A newer one never crosses by this.
+    fn release(
+        &mut self,
+        now: Now,
+        direction: Direction,
+        copy: Option<u64>,
+    ) -> Result<String, String> {
+        if let (Some(copy), Some(held)) = (copy, slot(&mut self.held, direction))
+            && copy != held.id.number()
+        {
+            return Err(
+                "a newer copy took the place of the one you chose, so nothing crossed".to_owned(),
+            );
+        }
+        // A copy that came just now is not in the menu, and maybe not even known
+        // here. Then nobody can mean what the answer would do.
+        let is_newer =
+            |held: &Held| direction == Direction::Outgoing && held.change.count != self.last.count;
+        if self.mac.count() != self.last.count
+            || self.held.get(direction).as_ref().is_some_and(is_newer)
+        {
+            return Err("the clipboard changed at this moment; look again and retry".to_owned());
+        }
         let manual = slot(&mut self.held, direction)
             .as_ref()
             .is_some_and(|held| held.hold == Some(Hold::Manual) && !held.released);
@@ -1268,6 +1420,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 .config()
                 .map(|config| config.default_policy(direction).as_str().to_owned()),
             window_ends_ms: window.map(|window| window.ends.0),
+            can_cross: self.can_cross(direction),
             waiting: self.waiting(direction, now),
         };
         let windows = self.engine.windows();
@@ -1282,7 +1435,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     }
 
     fn waiting(&self, direction: Direction, now: Now) -> Option<Waiting> {
-        let show = |wait, facts: &Item, deadline: Option<Mono>| Waiting {
+        let show = |id: ItemId, wait, facts: &Item, deadline: Option<Mono>| Waiting {
+            copy: id.number(),
             wait,
             kind: facts.kind.map_or("item", kind_word).to_owned(),
             bytes: facts.size,
@@ -1291,7 +1445,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         if direction == Direction::Outgoing
             && let Some(share) = &self.share
         {
-            return Some(show(Wait::Transfer, &share.facts, None));
+            return Some(show(share.id, Wait::Transfer, &share.facts, None));
         }
         let held = self.held.get(direction).as_ref()?;
         let wait = match held.hold {
@@ -1302,7 +1456,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             _ if matches!(held.place, Place::Leaving) => Wait::Download,
             _ => Wait::Fact,
         };
-        Some(show(wait, &held.facts, held.deadline))
+        Some(show(held.id, wait, &held.facts, held.deadline))
     }
 
     fn settings(&self) -> Settings {

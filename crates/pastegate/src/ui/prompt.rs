@@ -131,9 +131,15 @@ impl PromptPanel {
         this
     }
 
-    /// Puts it below the menu bar at the right, under `above` other prompts, and
-    /// leaves the focus where it is.
+    /// Shows it at [`PromptPanel::put`] and leaves the focus where it is.
     pub fn show(&self, mtm: MainThreadMarker, above: f64) {
+        self.put(mtm, above);
+        self.panel.orderFrontRegardless();
+    }
+
+    /// Puts it below the menu bar at the right, under other prompts that are
+    /// `above` points high together.
+    pub fn put(&self, mtm: MainThreadMarker, above: f64) {
         if let Some(screen) = NSScreen::mainScreen(mtm) {
             let free = screen.visibleFrame();
             let size = self.panel.frame().size;
@@ -142,7 +148,11 @@ impl PromptPanel {
             corner.y += free.size.height - size.height - 12.0 - above;
             self.panel.setFrameOrigin(corner);
         }
-        self.panel.orderFrontRegardless();
+    }
+
+    /// The height it takes from the prompts below it.
+    pub fn room(&self) -> f64 {
+        self.panel.frame().size.height + 8.0
     }
 
     /// Shows newer facts.

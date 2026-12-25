@@ -67,10 +67,10 @@ pub struct Ui {
 /// Runs the app until the user quits.
 pub fn run(paths: Paths) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("the app needs the main thread")?;
-    let first_run = paths.is_first_run();
     let problem = |error: std::io::Error| format!("PasteGate cannot start: {error}");
     let lock = paths.take().map_err(problem)?;
-    let _lock = lock.ok_or("PasteGate is already running")?;
+    let _lock = lock.ok_or("PasteGate is already running, or `pastegate check` or `reset` is")?;
+    let first_run = paths.is_first_run();
     let signals = runner::block_signals();
 
     let app = NSApplication::sharedApplication(mtm);
@@ -289,11 +289,7 @@ impl Ui {
         }
         self.last_tag += 1;
         let panel = PromptPanel::new(self.mtm, &self.target, prompt, self.last_tag);
-        let above = self
-            .prompts
-            .iter()
-            .map(|panel| panel.panel.frame().size.height + 8.0)
-            .sum();
+        let above = self.prompts.iter().map(PromptPanel::room).sum();
         panel.show(self.mtm, above);
         self.prompts.push(panel);
         if self.timer.is_none() {
@@ -313,13 +309,23 @@ impl Ui {
         }
     }
 
-    fn close_prompt(&mut self, id: ItemId) {
+    /// Takes a prompt away. The others move up, so that the next one does not
+    /// cover them.
+    pub fn close_prompt(&mut self, id: ItemId) {
+        let before = self.prompts.len();
         self.prompts.retain(|panel| {
             if panel.prompt.id == id {
                 panel.close();
             }
             panel.prompt.id != id
         });
+        if self.prompts.len() != before {
+            let mut above = 0.0;
+            for panel in &self.prompts {
+                panel.put(self.mtm, above);
+                above += panel.room();
+            }
+        }
         if self.prompts.is_empty()
             && let Some(timer) = self.timer.take()
         {
@@ -335,7 +341,7 @@ impl Ui {
         window.show(&self.settings);
         window.window.makeKeyAndOrderFront(None);
         ask_login(None);
-        NSApplication::sharedApplication(self.mtm).activate();
+        come_forward(self.mtm);
     }
 
     fn send(&self, message: Message) {
@@ -412,6 +418,15 @@ pub fn icon_image(symbol: &str, words: &str) -> Option<Retained<NSImage>> {
     Some(image)
 }
 
+/// Makes this app the active one.
+#[expect(
+    deprecated,
+    reason = "the new method needs macOS 14, and the app runs on 13"
+)]
+fn come_forward(mtm: MainThreadMarker) {
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+}
+
 fn alert(problem: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -419,7 +434,7 @@ fn alert(problem: &str) {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&text("PasteGate did not do that"));
     alert.setInformativeText(&text(problem));
-    NSApplication::sharedApplication(mtm).activate();
+    come_forward(mtm);
     alert.runModal();
 }
 
@@ -440,7 +455,7 @@ fn ask_minutes(mtm: MainThreadMarker, direction: Direction) -> Option<u64> {
     minutes.setStringValue(&text("30"));
     alert.setAccessoryView(Some(&minutes));
     alert.window().setInitialFirstResponder(Some(&minutes));
-    NSApplication::sharedApplication(mtm).activate();
+    come_forward(mtm);
     (alert.runModal() == NSAlertFirstButtonReturn)
         // 0 is refused by the controller, which explains the limits.
         .then(|| {

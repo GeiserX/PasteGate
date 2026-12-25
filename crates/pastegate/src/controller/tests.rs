@@ -15,6 +15,7 @@ use pastegate_macos::{self as macos, Exposed, Item as Content, ShareReport, Writ
 
 use super::*;
 use crate::command::POLICIES;
+use crate::ui::menu::{self, Action, Entry};
 
 const STEP: u64 = 10;
 const LOOKS_FOR: u64 = 2000;
@@ -35,12 +36,16 @@ struct World {
     gates: PerDirection<Gate>,
     found: PerDirection<Gate>,
     gate_fails: bool,
+    reset_fails: Option<Direction>,
     access: Access,
     download: u64,
     busy: Option<(Job, u64)>,
     late_write: Option<(u64, Snapshot)>,
     /// Too many earlier writes wait, so no new one starts.
     writes_full: bool,
+    /// A delivery writes at once, and its job ends after this time.
+    delivery: u64,
+    delivered: Option<Result<Written, Error>>,
     /// What the daemon saw while the outgoing gate was open.
     seen: BTreeSet<String>,
     /// What the phone really got. The daemon loses offers that come too soon.
@@ -84,11 +89,14 @@ impl World {
                 outgoing: Gate::Open,
             },
             gate_fails: false,
+            reset_fails: None,
             access: Access::Allowed,
             download: 50,
             busy: None,
             late_write: None,
             writes_full: false,
+            delivery: 0,
+            delivered: None,
             seen: BTreeSet::new(),
             on_phone: BTreeSet::new(),
             downloads: 0,
@@ -174,6 +182,15 @@ impl World {
                 self.downloads += 1;
                 self.ms + self.download.min(34_000)
             }
+            Job::Deliver { item, .. } => {
+                self.delivered = Some(if self.writes_full {
+                    Err(Error::WriteNotStarted)
+                } else {
+                    let count = self.put(Origin::Own, item.clone());
+                    Ok(Written { count })
+                });
+                self.ms + self.delivery
+            }
             _ => self.ms,
         };
         self.busy = Some((job, end));
@@ -193,10 +210,12 @@ impl World {
                 keep,
             } => {
                 let count = arrival.count;
+                let given = earlier.clone();
                 let earlier = earlier.unwrap_or_else(|| Snapshot::new(Vec::new()));
                 if self.count != count {
                     return Outcome::TakenOff {
-                        count,
+                        arrival,
+                        earlier: given,
                         item: keep.then_some(Err(Error::Changed)),
                         put_back: Ok(PutBack::NewerCopy),
                     };
@@ -204,7 +223,8 @@ impl World {
                 if keep && self.download > 34_000 {
                     self.late_write = Some((self.ms + self.download - 34_000, earlier));
                     return Outcome::TakenOff {
-                        count,
+                        arrival,
+                        earlier: given,
                         item: Some(Err(Error::TimedOut(Duration::from_secs(31)))),
                         put_back: Err(Error::WriteStillRunning),
                     };
@@ -212,14 +232,16 @@ impl World {
                 let item = keep.then(|| Ok(self.content.clone()));
                 if self.writes_full {
                     return Outcome::TakenOff {
-                        count,
+                        arrival,
+                        earlier: given,
                         item,
                         put_back: Err(Error::WriteNotStarted),
                     };
                 }
                 let count_now = self.put(Origin::Own, earlier);
                 Outcome::TakenOff {
-                    count,
+                    arrival,
+                    earlier: given,
                     item,
                     put_back: Ok(PutBack::Earlier(Written { count: count_now })),
                 }
@@ -254,13 +276,11 @@ impl World {
                     },
                 }
             }
-            Job::Deliver(item) if self.writes_full => {
-                Outcome::Delivered(item, Err(Error::WriteNotStarted))
-            }
-            Job::Deliver(item) => {
-                let count = self.put(Origin::Own, item.clone());
-                Outcome::Delivered(item, Ok(Written { count }))
-            }
+            Job::Deliver { count, item } => Outcome::Delivered {
+                count,
+                item,
+                written: self.delivered.take().expect("begun"),
+            },
         }
     }
 }
@@ -270,6 +290,9 @@ struct FakeMac(Shared);
 impl Mac for FakeMac {
     fn count(&self) -> isize {
         self.0.borrow().count
+    }
+    fn is_writing(&self) -> bool {
+        self.0.borrow().late_write.is_some()
     }
     fn access(&self) -> Access {
         self.0.borrow().access
@@ -295,6 +318,9 @@ impl Mac for FakeMac {
     }
     fn reset_gate(&self, direction: Direction) -> Result<(), Error> {
         let mut world = self.0.borrow_mut();
+        if world.reset_fails == Some(direction) {
+            return Err(Error::SettingsNotSaved);
+        }
         let found = *world.found.get(direction);
         *slot(&mut world.gates, direction) = found;
         Ok(())
@@ -381,6 +407,7 @@ impl Test {
         self.controller = None;
         let mut world = self.world.borrow_mut();
         world.busy = None;
+        world.late_write = None;
         world.news.clear();
         world.reported = 0;
         // Our writes are unknown to the next process.
@@ -409,6 +436,7 @@ impl Test {
                 && controller.next_call() <= now.mono
             {
                 controller.handle(now, None);
+                assert!(controller.next_call() > now.mono, "it never rests");
             }
         }
     }
@@ -546,8 +574,8 @@ fn a_yes_lets_only_ask_cross_and_a_command_only_manual() {
         assert_eq!(prompt.kind, Some(Kind::Text));
         assert!(prompt.size.is_some(), "the size arrives in the prompt");
         let release = match direction {
-            Direction::Incoming => Command::Accept,
-            Direction::Outgoing => Command::Share,
+            Direction::Incoming => Command::Accept { copy: None },
+            Direction::Outgoing => Command::Share { copy: None },
         };
         assert!(test.command(release).is_err(), "a command is no answer");
         test.send(Message::Allow(prompt.id));
@@ -573,8 +601,18 @@ fn a_cancelled_copy_never_crosses() {
             let mut test = with_policy(direction, policy);
             test.copies(direction, "a");
             test.run(2_000);
-            test.command(Command::Cancel { direction: None }).unwrap();
-            assert!(test.command(Command::Cancel { direction: None }).is_err());
+            test.command(Command::Cancel {
+                direction: None,
+                copy: None,
+            })
+            .unwrap();
+            assert!(
+                test.command(Command::Cancel {
+                    direction: None,
+                    copy: None
+                })
+                .is_err()
+            );
             test.run(40_000);
             assert!(!test.crossed(direction, "a"), "{direction:?} {policy:?}");
         }
@@ -584,7 +622,11 @@ fn a_cancelled_copy_never_crosses() {
     test.copy("a");
     test.run(700);
     assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Transfer));
-    test.command(Command::Cancel { direction: None }).unwrap();
+    test.command(Command::Cancel {
+        direction: None,
+        copy: None,
+    })
+    .unwrap();
     test.run(5_000);
     assert!(!test.seen("a"));
 }
@@ -732,7 +774,7 @@ fn a_kill_during_a_share_is_repaired_at_the_next_start() {
     let mut test = Test::new("always", "manual");
     test.copy("allowed");
     test.run(2_000);
-    test.command(Command::Share).unwrap();
+    test.command(Command::Share { copy: None }).unwrap();
     while test.gates().1 == Gate::Closed {
         test.run(STEP);
     }
@@ -759,7 +801,7 @@ fn a_copy_made_during_a_share_is_decided_on_its_own() {
     let mut test = Test::new("always", "manual");
     test.copy("allowed");
     test.run(2_000);
-    test.command(Command::Share).unwrap();
+    test.command(Command::Share { copy: None }).unwrap();
     while test.gates().1 == Gate::Closed {
         test.run(STEP);
     }
@@ -947,7 +989,11 @@ fn a_slow_download_blocks_nothing_and_can_be_cancelled() {
     test.phone_copies("incoming");
     test.run(5_000);
     assert!(test.wait_of(Direction::Incoming).is_some());
-    test.command(Command::Cancel { direction: None }).unwrap();
+    test.command(Command::Cancel {
+        direction: None,
+        copy: None,
+    })
+    .unwrap();
     test.run(30_000);
     assert_eq!(test.on_mac(), "mine");
 
@@ -974,7 +1020,7 @@ fn a_download_that_hangs_ends_with_the_earlier_clipboard() {
     test.run(10_000);
     assert_eq!(test.on_mac(), "mine");
     // It is the same copy as before, so the command still works.
-    test.command(Command::Share).unwrap();
+    test.command(Command::Share { copy: None }).unwrap();
     test.run(5_000);
     assert!(test.crossed(Direction::Outgoing, "mine"));
 }
@@ -1026,6 +1072,244 @@ fn quitting_during_a_download_waits_until_the_item_is_gone() {
     assert!(test.world.borrow().finished);
     assert_eq!(test.on_mac(), "mine");
     assert!(!test.seen("mine"));
+}
+
+#[test]
+fn stopping_during_a_write_that_macos_delays_waits_for_its_end() {
+    for quits in [false, true] {
+        let mut test = Test::new("ask", "never");
+        test.copy("mine");
+        test.run(1_000);
+        test.world.borrow_mut().download = 40_000;
+        test.phone_copies("incoming");
+        test.run(1_000);
+        if quits {
+            test.send(Message::Quit);
+        } else {
+            test.command(Command::Pause).unwrap();
+        }
+        let stopped =
+            |test: &Test| test.world.borrow().finished || test.status().state == State::Paused;
+        // The job gave up, and the write behind it still comes.
+        test.run(38_000);
+        assert!(test.world.borrow().late_write.is_some());
+        assert!(!stopped(&test), "quits: {quits}");
+        assert_eq!(test.gates().1, Gate::Closed);
+        test.run(10_000);
+        assert!(stopped(&test), "quits: {quits}");
+        assert_eq!(test.on_mac(), "mine");
+        assert!(!test.seen("mine"), "offered again, quits: {quits}");
+    }
+}
+
+#[test]
+fn a_share_behind_a_slow_download_does_not_keep_the_app_busy() {
+    let mut test = Test::new("ask", "always");
+    test.copy("mine");
+    test.run(1_000);
+    assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Transfer));
+    test.world.borrow_mut().download = 10_000;
+    test.phone_copies("incoming");
+    // `run` checks that the controller rests after each call.
+    test.run(20_000);
+    assert!(test.crossed(Direction::Outgoing, "mine"));
+}
+
+#[test]
+fn quitting_gives_up_on_a_write_that_never_ends() {
+    let mut test = Test::new("ask", "never");
+    test.world.borrow_mut().download = 10_000_000;
+    test.phone_copies("incoming");
+    test.run(1_000);
+    test.send(Message::Quit);
+    test.run(70_000);
+    assert!(!test.world.borrow().finished);
+    test.run(20_000);
+    assert!(test.world.borrow().finished);
+}
+
+#[test]
+fn a_setting_that_does_not_come_back_is_no_finished_pause() {
+    for direction in Direction::ALL {
+        let mut test = Test::new("ask", "never");
+        test.world.borrow_mut().reset_fails = Some(direction);
+        let (sender, answer) = mpsc::channel();
+        let reply: Reply = Box::new(move |result| sender.send(result).unwrap());
+        test.send(Message::Command(Command::Reset, reply));
+        test.run(10_000);
+        assert!(answer.try_recv().expect("an answer").is_err());
+        assert_eq!(test.status().state, State::Pausing);
+        assert_eq!(test.status().look(), crate::status::Look::Error);
+        test.world.borrow_mut().reset_fails = None;
+        test.run(2_000);
+        assert_eq!(test.status().state, State::Paused);
+        assert!(test.status().problems.is_empty());
+        assert_eq!(test.gates(), (Gate::Open, Gate::Open));
+    }
+    // A logout must not hang for good.
+    let mut test = Test::new("ask", "never");
+    test.world.borrow_mut().reset_fails = Some(Direction::Incoming);
+    test.send(Message::Quit);
+    test.run(4_000);
+    assert!(!test.world.borrow().finished);
+    test.run(10_000);
+    assert!(test.world.borrow().finished);
+}
+
+#[test]
+fn a_removal_that_never_started_is_tried_again() {
+    for (config, kept) in [("ask", true), ("never", false)] {
+        let mut test = Test::with(&format!(
+            "incoming = \"always\"\noutgoing = \"never\"\n[[rules]]\nkind = \"text\"\ndirection = \"incoming\"\npolicy = \"{config}\"\n"
+        ));
+        test.copy("mine");
+        test.run(1_000);
+        test.world.borrow_mut().writes_full = true;
+        test.phone_copies("incoming");
+        test.run(20_000);
+        assert_eq!(test.on_mac(), "incoming");
+        assert_eq!(test.status().problems.len(), 1);
+        test.world.borrow_mut().writes_full = false;
+        test.run(9_000);
+        assert_eq!(test.on_mac(), "mine", "{config}");
+        assert!(test.status().problems.is_empty());
+        let prompts = test.world.borrow().open_prompts.len();
+        assert_eq!(prompts, usize::from(kept), "{config}: asked once");
+    }
+
+    // A newer copy ends it.
+    let mut test = Test::new("ask", "never");
+    test.world.borrow_mut().writes_full = true;
+    test.phone_copies("incoming");
+    test.run(3_000);
+    test.copy("newer");
+    test.run(1_000);
+    assert!(test.status().problems.is_empty());
+    test.world.borrow_mut().writes_full = false;
+    test.run(20_000);
+    assert_eq!(test.on_mac(), "newer");
+}
+
+#[test]
+fn the_end_of_an_older_delivery_leaves_a_newer_copy_alone() {
+    for fails in [false, true] {
+        let mut test = Test::new("ask", "never");
+        test.phone_copies("older");
+        test.run(1_000);
+        let older = test.last_prompt().id;
+        test.world.borrow_mut().delivery = 1_000;
+        test.world.borrow_mut().writes_full = fails;
+        test.send(Message::Allow(older));
+        test.run(200);
+        assert_eq!(test.on_mac(), if fails { "" } else { "older" });
+        // The job of the older one still runs.
+        test.world.borrow_mut().writes_full = false;
+        test.phone_copies("newer");
+        test.run(200);
+        let newer = test.last_prompt().id;
+        assert_ne!(newer, older);
+        test.send(Message::Allow(newer));
+        assert_eq!(test.wait_of(Direction::Incoming), Some(Wait::Transfer));
+        test.run(5_000);
+        assert_eq!(test.on_mac(), "newer", "fails: {fails}");
+        assert_eq!(test.world.borrow().origin, Origin::Own, "delivered");
+        assert_eq!(test.wait_of(Direction::Incoming), None);
+    }
+}
+
+/// What a click on this item does, in a menu that opened now.
+fn menu_item(test: &Test, wanted: &str) -> Command {
+    menu::entries(&test.status())
+        .into_iter()
+        .find_map(|entry| match entry {
+            Entry::Item {
+                title,
+                action: Action::Do(command),
+                ..
+            } if title.trim() == wanted => Some(command),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {wanted} in the menu"))
+}
+
+#[test]
+fn a_click_in_an_open_menu_never_releases_a_copy_that_came_later() {
+    for (direction, name) in [
+        (Direction::Outgoing, "Share Now"),
+        (Direction::Incoming, "Accept Now"),
+    ] {
+        // The new copy comes at every moment before the click, also when the
+        // app has not noticed it yet.
+        for noticed in [0, 50, 150, 300, 1_000] {
+            let mut test = with_policy(direction, Policy::Manual);
+            test.copies(direction, "shown");
+            test.run(1_000);
+            let click = menu_item(&test, name);
+            test.copies(direction, "unseen");
+            test.run(noticed);
+            let answer = test.command(click);
+            let problem = answer.expect_err("refused");
+            if noticed >= 300 {
+                assert!(problem.contains("newer copy"), "{problem}");
+            }
+            test.run(10_000);
+            let case = format!("{name} after {noticed} ms");
+            assert!(!test.seen("unseen") && !test.seen("shown"), "{case}");
+            if direction == Direction::Incoming {
+                assert_ne!(test.on_mac(), "unseen", "{case}");
+            }
+            assert_eq!(test.wait_of(direction), Some(Wait::Command), "{case}");
+            // A menu that opens now shows the new copy.
+            test.command(menu_item(&test, name)).unwrap();
+            test.run(5_000);
+            assert!(test.crossed(direction, "unseen"), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_cancel_in_an_open_menu_leaves_a_copy_that_came_later() {
+    for direction in Direction::ALL {
+        let mut test = with_policy(direction, Policy::Manual);
+        test.copies(direction, "shown");
+        test.run(1_000);
+        let click = menu_item(&test, "Cancel");
+        test.copies(direction, "newer");
+        test.run(1_000);
+        assert!(test.command(click).is_err());
+        assert_eq!(test.wait_of(direction), Some(Wait::Command));
+        test.command(menu_item(&test, "Cancel")).unwrap();
+        assert_eq!(test.wait_of(direction), None);
+    }
+}
+
+#[test]
+fn a_menu_item_still_works_after_an_incoming_copy_came_and_went() {
+    // The same copy is back under another change count.
+    let mut test = Test::new("ask", "manual");
+    test.copy("mine");
+    test.run(1_000);
+    let click = menu_item(&test, "Share Now");
+    test.phone_copies("incoming");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "mine");
+    test.command(click).unwrap();
+    test.run(5_000);
+    assert!(test.crossed(Direction::Outgoing, "mine"));
+}
+
+#[test]
+fn a_rule_that_lets_copies_through_shows_in_the_icon() {
+    use crate::status::Look;
+    let icon = |policy| {
+        let rule = format!("[[rules]]\nkind = \"image\"\npolicy = \"{policy}\"\n");
+        let test = Test::with(&format!(
+            "incoming = \"never\"\noutgoing = \"never\"\n{rule}"
+        ));
+        test.status().look()
+    };
+    assert_eq!(icon("always"), Look::Open);
+    assert_eq!(icon("never"), Look::Closed);
 }
 
 // ---- Time ----

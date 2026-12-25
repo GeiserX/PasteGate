@@ -42,6 +42,8 @@ pub struct Side {
     pub policy: Option<String>,
     /// The end of the timed window, in milliseconds since 1970.
     pub window_ends_ms: Option<u64>,
+    /// Whether the policy, a timed window or a rule can let a copy through.
+    pub can_cross: bool,
     /// The copy that waits.
     pub waiting: Option<Waiting>,
 }
@@ -49,6 +51,9 @@ pub struct Side {
 /// A copy that has not crossed yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waiting {
+    /// Names this copy as long as the app runs. An action on what the user saw
+    /// carries it, so that it never does anything to a newer copy.
+    pub copy: u64,
     /// What it waits for.
     #[serde(rename = "for")]
     pub wait: Wait,
@@ -111,17 +116,11 @@ impl Status {
             Look::Paused
         } else if sides.iter().any(|side| side.waiting.is_some()) {
             Look::Waiting
-        } else if self.universal_clipboard && sides.iter().any(|side| side.lets_through()) {
+        } else if self.universal_clipboard && sides.iter().any(|side| side.can_cross) {
             Look::Open
         } else {
             Look::Closed
         }
-    }
-}
-
-impl Side {
-    fn lets_through(&self) -> bool {
-        self.window_ends_ms.is_some() || self.policy.as_deref().is_some_and(|p| p != "never")
     }
 }
 
@@ -144,6 +143,7 @@ pub(crate) fn sample() -> Status {
         universal_clipboard: true,
         incoming: Side {
             policy: Some("always".into()),
+            can_cross: true,
             ..Side::default()
         },
         outgoing: Side {
@@ -163,13 +163,15 @@ mod tests {
     fn the_icon_has_one_look_for_each_state() {
         let mut status = sample();
         assert_eq!(status.look(), Look::Open);
-        status.incoming.policy = Some("never".into());
+        status.incoming.can_cross = false;
         assert_eq!(status.look(), Look::Closed);
-        status.outgoing.window_ends_ms = Some(1);
+        // By a rule or a timed window, while the policy still says never.
+        status.outgoing.can_cross = true;
         assert_eq!(status.look(), Look::Open);
         status.universal_clipboard = false;
         assert_eq!(status.look(), Look::Closed);
         status.incoming.waiting = Some(Waiting {
+            copy: 1,
             wait: Wait::Answer,
             kind: "text".into(),
             bytes: None,

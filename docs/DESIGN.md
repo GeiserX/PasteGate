@@ -134,7 +134,7 @@ Measured between two Macs on macOS 26.6.1 and 26.7.4: each key closes its own di
 
 ### What PasteGate does
 
-**Outgoing.** The gate is closed all the time while PasteGate runs, also under `always`. For each allowed copy, PasteGate opens the gate, writes the same content again and closes the gate after 0.3 seconds. So a password stays back even under `always`, and an earlier clipboard that comes back is never offered.
+**Outgoing.** The gate is closed all the time while PasteGate runs, also under `always`. For each allowed copy, PasteGate opens the gate, writes the same content again, waits 0.3 seconds and closes the gate. The gate is also open during the write. That takes milliseconds, but when macOS is slow it can take up to 3 seconds more. Then PasteGate gives up and closes the gate. So a password stays back even under `always`, and an earlier clipboard that comes back is never offered.
 
 **Incoming.** The gate is open only while some incoming copy could be allowed: by the policy, a timed window or a rule. macOS puts an arrival on the clipboard before anybody can decide. PasteGate then takes it off if it must not cross yet, and puts the earlier clipboard back. A blocked arrival is removed without a download. A held one is downloaded, kept in memory and delivered after a yes.
 
@@ -142,6 +142,9 @@ Measured between two Macs on macOS 26.6.1 and 26.7.4: each key closes its own di
 
 - An allowed share starts 2 seconds after the last change of the clipboard. Until then, the user can cancel it, and a newer copy replaces it.
 - A pause, a reset or a quit puts the settings back 2.5 seconds after the last change of the clipboard. Until then the outgoing gate stays closed. If a copy arrives at that moment, the gate closes again and the wait starts again.
+- Before that, a pause, a reset or a quit waits for each write that macOS has not finished, because the earlier clipboard is only in memory. If a write takes longer than 45 seconds, a quit ends without it.
+- PasteGate counts as paused only when both settings are back. Until then it tries again every second and shows the problem. A quit gives up after 5 seconds, and `pastegate reset` can put the setting back later.
+- If macOS takes no new write, a removal of an incoming copy is tried again after 1 second, and then at longer intervals up to 8 seconds.
 - At every start, the outgoing gate closes before anything else. This repairs a gate that a killed process left open.
 - PasteGate checks both gates every second and closes one that another program opened.
 
@@ -160,8 +163,8 @@ Measured between two Macs with macOS 26:
 ### What PasteGate cannot prevent
 
 - An incoming copy can be pasted for a moment, until PasteGate has taken it off the clipboard. For a held copy this lasts until its download ends.
-- A copy made in the 0.3 seconds in which the gate is open for another one can cross. PasteGate takes it back, and shows a warning.
-- If the process is killed in those 0.3 seconds, the outgoing gate stays open until the next start.
+- A copy made while the gate is open for another one can cross. That is 0.3 seconds plus the time of the write, so up to 3.3 seconds when macOS is slow. PasteGate takes it back, and shows a warning.
+- If the process is killed in that time, the outgoing gate stays open until the next start.
 - After a kill at any other time, the outgoing gate stays closed until the next start or `pastegate reset`.
 - The clipboard is empty after a removed arrival when the earlier content is not known. That is the case when macOS refuses the read, or when the earlier content came from another device before PasteGate started.
 - At a start and after a resume, PasteGate decides about the content on the clipboard. If it came from another device and must not cross, PasteGate removes it.
@@ -182,6 +185,10 @@ Measured between two Macs with macOS 26:
 `pastegate --help` lists the commands. They talk to the running app. `reset` and `check` also work without it.
 
 The app listens on a Unix socket in its folder. The folder and the socket belong to the user, and no other user can open them.
+
+A menu item is about the copy that the menu showed. If a newer copy came while the menu was open, *Share Now*, *Accept Now* and *Cancel* do nothing and say so.
+
+`reset` and `check` take the lock of the app before they change a setting, so the app cannot start in the middle.
 
 `check` tells what it really knows. That a gate is closed means that the setting is there and that this macOS knows its name. Only a copy to another device shows that the gate works, and `check` says so.
 

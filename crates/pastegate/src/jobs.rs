@@ -39,7 +39,12 @@ pub enum Job {
         marks: Marks,
     },
     /// Put a held item on the clipboard.
-    Deliver(Snapshot),
+    Deliver {
+        /// The change count of its arrival.
+        count: isize,
+        /// The item.
+        item: Snapshot,
+    },
 }
 
 /// What a job did.
@@ -49,10 +54,12 @@ pub enum Outcome {
     Looked(Change),
     /// The content of the copy with this change count.
     Read(isize, Result<Snapshot, Error>),
-    /// The remote item with this change count left the clipboard.
+    /// A remote item left the clipboard, or not.
     TakenOff {
-        /// Its change count.
-        count: isize,
+        /// The item.
+        arrival: Change,
+        /// What the job had to put back.
+        earlier: Option<Snapshot>,
         /// Its content, if it was read.
         item: Option<Result<Snapshot, Error>>,
         /// What is there instead.
@@ -72,7 +79,14 @@ pub enum Outcome {
     /// A file promise cannot be shared, and writing it again would break it.
     Promised,
     /// The held item is on the clipboard, or not.
-    Delivered(Snapshot, Result<Written, Error>),
+    Delivered {
+        /// The change count of its arrival.
+        count: isize,
+        /// The item.
+        item: Snapshot,
+        /// How it went.
+        written: Result<Written, Error>,
+    },
 }
 
 /// Does one job. This can take as long as a download.
@@ -89,36 +103,31 @@ pub fn perform(job: Job, clipboard: &Clipboard, gates: &Gates) -> Outcome {
             earlier,
             keep,
         } => {
-            let count = arrival.count;
-            let earlier = earlier.as_ref();
-            if !keep {
-                return Outcome::TakenOff {
-                    count,
-                    item: None,
-                    put_back: clipboard.discard(&arrival, earlier),
-                };
-            }
-            match clipboard.hold(&arrival, earlier, options) {
-                Ok(held) => Outcome::TakenOff {
-                    count,
-                    item: Some(held.item),
-                    put_back: held.put_back,
-                },
-                // Only a newer copy, because the caller passes remote items.
-                Err(error) => Outcome::TakenOff {
-                    count,
-                    item: Some(Err(error.clone())),
-                    put_back: match error {
-                        Error::Changed => Ok(PutBack::NewerCopy),
-                        other => Err(other),
-                    },
-                },
+            let (item, put_back) = if keep {
+                match clipboard.hold(&arrival, earlier.as_ref(), options) {
+                    Ok(held) => (Some(held.item), held.put_back),
+                    // Only a newer copy, because the caller passes remote items.
+                    Err(Error::Changed) => (Some(Err(Error::Changed)), Ok(PutBack::NewerCopy)),
+                    Err(error) => (Some(Err(error.clone())), Err(error)),
+                }
+            } else {
+                (None, clipboard.discard(&arrival, earlier.as_ref()))
+            };
+            Outcome::TakenOff {
+                arrival,
+                earlier,
+                item,
+                put_back,
             }
         }
         Job::Share { count, marks } => share(clipboard, gates, count, marks, options),
-        Job::Deliver(item) => {
+        Job::Deliver { count, item } => {
             let written = clipboard.deliver(&item);
-            Outcome::Delivered(item, written)
+            Outcome::Delivered {
+                count,
+                item,
+                written,
+            }
         }
     }
 }
@@ -276,6 +285,7 @@ mod tests {
         let setup = Setup::new("off");
         let earlier = Snapshot::new(vec![Item::new().with(TEXT, "earlier")]);
         let arrival = setup.copy(&[(TEXT, "incoming"), (REMOTE, "")]);
+        let count = arrival.count;
         let done = setup.run(Job::TakeOff {
             arrival,
             earlier: Some(earlier),
@@ -290,7 +300,7 @@ mod tests {
             panic!("{done:?}");
         };
         assert_eq!(setup.text().as_deref(), Some("earlier"));
-        setup.run(Job::Deliver(item));
+        setup.run(Job::Deliver { count, item });
         assert_eq!(setup.text().as_deref(), Some("incoming"));
 
         let arrival = setup.copy(&[(TEXT, "never"), (REMOTE, "")]);

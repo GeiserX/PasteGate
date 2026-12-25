@@ -1,9 +1,11 @@
 //! Where PasteGate keeps its files.
 
-use std::fs::{DirBuilder, File, Permissions, TryLockError};
+use std::fs::{DirBuilder, DirEntry, File, Permissions, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+const LOCK: &str = "running.lock";
 
 /// The folder of PasteGate and the files in it.
 #[derive(Debug, Clone)]
@@ -42,9 +44,24 @@ impl Paths {
         self.folder.join("pastegate.sock")
     }
 
-    /// Whether PasteGate never ran here.
+    /// Whether the app never ran here. The folder can exist already, because
+    /// [`Paths::take`] makes it for `reset` and `check` too, with an empty lock
+    /// file. So a configuration that somebody deleted never looks like this.
     pub fn is_first_run(&self) -> bool {
-        !self.folder.exists()
+        let is_empty_lock = |file: io::Result<DirEntry>| {
+            file.is_ok_and(|file| {
+                file.file_name() == LOCK && file.metadata().is_ok_and(|data| data.len() == 0)
+            })
+        };
+        match std::fs::read_dir(&self.folder) {
+            Ok(mut files) => files.all(is_empty_lock),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
+    /// Ends the first run, once the configuration is there.
+    pub fn end_first_run(&self) -> io::Result<()> {
+        std::fs::write(self.folder.join(LOCK), "The app ran here.\n")
     }
 
     /// Makes the folder, for this user only, and takes the lock that only one
@@ -52,7 +69,10 @@ impl Paths {
     /// the file or with the process.
     pub fn take(&self) -> io::Result<Option<File>> {
         make_private(&self.folder)?;
-        let lock = File::create(self.folder.join("running.lock"))?;
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(self.folder.join(LOCK))?;
         match lock.try_lock() {
             Ok(()) => Ok(Some(lock)),
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -80,11 +100,26 @@ mod tests {
         assert!(paths.is_first_run());
         let lock = paths.take().unwrap();
         assert!(lock.is_some());
-        assert!(!paths.is_first_run());
+        assert!(paths.is_first_run(), "only the lock is there");
         assert!(paths.take().unwrap().is_none());
         let mode = std::fs::metadata(&paths.folder).unwrap().permissions();
         assert_eq!(mode.mode() & 0o777, 0o700);
         drop(lock);
         assert!(paths.take().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_lost_configuration_is_not_a_first_run() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = Paths::in_folder(temporary.path().join("PasteGate"));
+        let lock = paths.take().unwrap();
+        let file = pastegate_core::ConfigFile::new(paths.config());
+        file.create(pastegate_core::Preset::default()).unwrap();
+        paths.end_first_run().unwrap();
+        assert!(!paths.is_first_run());
+        std::fs::remove_file(paths.config()).unwrap();
+        drop(lock);
+        let _lock = paths.take().unwrap();
+        assert!(!paths.is_first_run());
     }
 }

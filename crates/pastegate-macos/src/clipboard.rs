@@ -165,19 +165,26 @@ impl Clipboard {
     }
 
     /// What macOS lets this app read. This never waits: while another thread
-    /// reads, it is the answer from before.
+    /// reads, it is the answer from before, and before the first answer it is
+    /// [`Access::Undecided`]. So it is for showing only. A read asks again itself.
     pub fn access(&self) -> Access {
-        #[cfg(test)]
-        if let Some(access) = self.access_for_test {
-            return access;
-        }
         let mut last = lock(&self.last_access);
         let _turn = match self.turn.try_lock() {
             Ok(turn) => turn,
             Err(TryLockError::Poisoned(turn)) => turn.into_inner(),
             Err(TryLockError::WouldBlock) => return *last,
         };
-        *last = autoreleasepool(|_| {
+        *last = self.ask_access();
+        *last
+    }
+
+    /// Asks macOS. The caller has the turn.
+    fn ask_access(&self) -> Access {
+        #[cfg(test)]
+        if let Some(access) = self.access_for_test {
+            return access;
+        }
+        autoreleasepool(|_| {
             let pasteboard = self.pasteboard();
             // The question exists since macOS 15.4. Before that, all may read.
             if !pasteboard.respondsToSelector(sel!(accessBehavior)) {
@@ -189,8 +196,15 @@ impl Clipboard {
                 NSPasteboardAccessBehavior::AlwaysDeny => Access::Denied,
                 _ => Access::Undecided,
             }
-        });
-        *last
+        })
+    }
+
+    /// Whether a write still runs, also one that ended with
+    /// [`Error::WriteStillRunning`]. When this is false, no write of this
+    /// clipboard or its clones comes later, and [`Clipboard::count`] knows them
+    /// all.
+    pub fn is_writing(&self) -> bool {
+        self.waiting_writes.load(Ordering::Acquire) > 0
     }
 
     /// Reads the types of what is on the clipboard now and classifies it. This
@@ -241,14 +255,16 @@ impl Clipboard {
     /// Reads all items with all their types. `count` says which copy to read,
     /// and any other one gives [`Error::Changed`].
     pub fn snapshot(&self, count: isize, options: ReadOptions) -> Result<Snapshot> {
-        match self.access() {
-            Access::Denied => return Err(Error::AccessDenied),
-            Access::Prompts if !options.allow_prompt => return Err(Error::WouldPrompt),
-            _ => {}
-        }
         let clipboard = self.clone();
         with_timeout(&self.waiting_reads, options.timeout, move || {
             let _turn = lock(&clipboard.turn);
+            // Asked with the turn, because an older answer could be wrong, and
+            // then the read shows a prompt that the caller did not allow.
+            match clipboard.ask_access() {
+                Access::Denied => return Err(Error::AccessDenied),
+                Access::Prompts if !options.allow_prompt => return Err(Error::WouldPrompt),
+                _ => {}
+            }
             let pasteboard = clipboard.pasteboard();
             if pasteboard.changeCount() != count {
                 return Err(Error::Changed);
@@ -535,6 +551,22 @@ mod tests {
     }
 
     #[test]
+    fn a_read_that_had_to_wait_still_asks_for_access_first() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.offer_slowly(&[], Duration::from_secs(1));
+        let count = clipboard.count();
+        let reader = clipboard.other_app();
+        clipboard.set_access(Access::Prompts);
+        thread::scope(|scope| {
+            scope.spawn(|| reader.snapshot(count, ReadOptions::default()).unwrap());
+            thread::sleep(Duration::from_millis(200));
+            assert_eq!(clipboard.access(), Access::Undecided, "it never waits");
+            let read = clipboard.snapshot(count, ReadOptions::default());
+            assert_eq!(read, Err(Error::WouldPrompt));
+        });
+    }
+
+    #[test]
     fn a_slow_read_times_out_and_holds_up_only_the_clipboard() {
         let clipboard = TestClipboard::new();
         clipboard.offer_slowly(&[], Duration::from_secs(2));
@@ -570,11 +602,16 @@ mod tests {
         assert_eq!(result, Err(Error::WriteStillRunning));
         assert!(start.elapsed() < WRITE_TIME + Duration::from_millis(400));
         assert_eq!(app.count(), before, "not written yet");
+        assert!(clipboard.is_writing());
         while app.count() == before {
             assert!(start.elapsed() < WRITE_TIME * 3, "never written");
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(clipboard.current().origin, Origin::Own);
+        while clipboard.is_writing() {
+            assert!(start.elapsed() < WRITE_TIME * 3, "never ended");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

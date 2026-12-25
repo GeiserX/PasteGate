@@ -88,14 +88,18 @@ pub fn entries(status: &Status) -> Vec<Entry> {
                 "    {}",
                 capital(&describe_waiting(waiting))
             )));
+            // An open menu keeps its text, and a new copy can come meanwhile. The
+            // click is about the copy that the user saw.
+            let copy = Some(waiting.copy);
             if waiting.wait == Wait::Command {
                 all.push(match direction {
-                    Direction::Incoming => item("    Accept Now", Command::Accept),
-                    Direction::Outgoing => item("    Share Now", Command::Share),
+                    Direction::Incoming => item("    Accept Now", Command::Accept { copy }),
+                    Direction::Outgoing => item("    Share Now", Command::Share { copy }),
                 });
             }
             let cancel = Command::Cancel {
                 direction: Some(direction),
+                copy,
             };
             all.push(item("    Cancel", cancel));
         }
@@ -301,6 +305,7 @@ mod tests {
         let mut status = sample();
         let waiting = |wait| {
             Some(Waiting {
+                copy: 7,
                 wait,
                 kind: "text".into(),
                 bytes: Some(3),
@@ -310,14 +315,15 @@ mod tests {
         status.outgoing.waiting = waiting(Wait::Command);
         status.incoming.waiting = waiting(Wait::Answer);
         let menu = entries(&status);
-        assert!(has(&menu, Action::Do(Command::Share)));
+        let copy = Some(7);
+        assert!(has(&menu, Action::Do(Command::Share { copy })));
         assert!(
-            !has(&menu, Action::Do(Command::Accept)),
+            !has(&menu, Action::Do(Command::Accept { copy })),
             "it needs an answer"
         );
         for direction in Direction::ALL {
             let direction = Some(direction);
-            assert!(has(&menu, Action::Do(Command::Cancel { direction })));
+            assert!(has(&menu, Action::Do(Command::Cancel { direction, copy })));
         }
     }
 

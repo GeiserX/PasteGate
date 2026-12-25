@@ -103,6 +103,9 @@ pub enum Edit {
     ChangeRule(usize, RuleText, RuleText),
     /// Removes the rule at this place, if it is still this one.
     RemoveRule(usize, RuleText),
+    /// Exchanges the rule at this place, if it is still this one, with the one
+    /// above it.
+    MoveRuleUp(usize, RuleText),
     /// Exchanges the rule at this place, if it is still this one, with the next.
     MoveRuleDown(usize, RuleText),
 }
@@ -136,7 +139,11 @@ fn apply(doc: &mut ConfigDoc, edit: &Edit) -> bool {
         Edit::AskTimeout(seconds) => set_seconds(doc, "ask_timeout_seconds", *seconds),
         Edit::Delay(seconds) => set_seconds(doc, "delay_seconds", *seconds),
         Edit::AllowConcealed(allow) => set(doc.document_mut(), "allow_concealed", (*allow).into()),
-        Edit::AddRule(_) | Edit::ChangeRule(..) | Edit::RemoveRule(..) | Edit::MoveRuleDown(..) => {
+        Edit::AddRule(_)
+        | Edit::ChangeRule(..)
+        | Edit::RemoveRule(..)
+        | Edit::MoveRuleUp(..)
+        | Edit::MoveRuleDown(..) => {
             return edit_rules(doc.document_mut(), edit);
         }
     }
@@ -189,6 +196,10 @@ fn edit_rules(doc: &mut DocumentMut, edit: &Edit) -> bool {
         }
         Edit::RemoveRule(place, old) if is_still(&rules, *place, old) => {
             rules.remove(*place);
+            true
+        }
+        Edit::MoveRuleUp(place, old) if is_still(&rules, *place, old) && *place > 0 => {
+            rules.swap(*place, place - 1);
             true
         }
         Edit::MoveRuleDown(place, old)
@@ -328,6 +339,21 @@ policy = "ask"
         edit(&path, &Edit::RemoveRule(0, after[0].clone())).unwrap();
         edit(&path, &Edit::RemoveRule(0, after[1].clone())).unwrap();
         assert!(load(&path).unwrap().rules.is_empty());
+    }
+
+    #[test]
+    fn only_the_selected_rule_moves_up() {
+        let (_folder, path) = file(FILE);
+        let [first, second] = load(&path).unwrap().rules.try_into().unwrap();
+        // Another program changed the selected rule, and not the one above it.
+        let other = rule(Policy::Manual);
+        edit(&path, &Edit::ChangeRule(1, second.clone(), other.clone())).unwrap();
+        assert!(edit(&path, &Edit::MoveRuleUp(1, second)).is_err());
+        let rules = || load(&path).unwrap().rules;
+        assert_eq!(rules(), [first.clone(), other.clone()]);
+        edit(&path, &Edit::MoveRuleUp(1, other.clone())).unwrap();
+        assert_eq!(rules(), [other.clone(), first]);
+        assert!(edit(&path, &Edit::MoveRuleUp(0, other)).is_err());
     }
 
     #[test]

@@ -327,11 +327,11 @@ impl SettingsWindow {
                 Edit::MoveRuleDown(row, old)
             }
             Control::RuleUp => {
-                let (row, _) = self.selected()?;
-                let Some(above) = row.checked_sub(1) else {
+                let (row, old) = self.selected()?;
+                if row == 0 {
                     return Ok(None);
-                };
-                Edit::MoveRuleDown(above, self.rules()[above].clone())
+                }
+                Edit::MoveRuleUp(row, old)
             }
             Control::Login | Control::ShowFile => return Ok(None),
         };

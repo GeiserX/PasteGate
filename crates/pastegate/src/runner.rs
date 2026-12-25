@@ -6,7 +6,9 @@ use std::time::Duration;
 use std::{io, mem, process, ptr, thread};
 
 use pastegate_core::Direction;
-use pastegate_macos::{self as macos, Access, Clipboard, Error, Gate, GateStatus, Gates, Watcher};
+use pastegate_macos::{
+    self as macos, Access, Clipboard, Error, Gate, GateStatus, Gates, ResetOutcome, Watcher,
+};
 
 use crate::clock;
 use crate::controller::{Controller, Mac, Message, QUIET, Screen};
@@ -27,6 +29,9 @@ struct RealMac {
 impl Mac for RealMac {
     fn count(&self) -> isize {
         self.clipboard.count()
+    }
+    fn is_writing(&self) -> bool {
+        self.clipboard.is_writing()
     }
     fn access(&self) -> Access {
         self.clipboard.access()
@@ -146,8 +151,8 @@ pub fn quit_on_signal(signals: libc::sigset_t, messages: Sender<Message>) -> io:
 }
 
 /// Waits until the last copy is too old to leak through a gate that opens. For a
-/// process that did not see when it was made.
-pub fn wait_until_quiet(clipboard: &Clipboard) {
+/// process that did not see when it was made. Returns its change count.
+pub fn wait_until_quiet(clipboard: &Clipboard) -> isize {
     let mut count = clipboard.count();
     let mut left = QUIET;
     while !left.is_zero() {
@@ -158,5 +163,66 @@ pub fn wait_until_quiet(clipboard: &Clipboard) {
             count = now;
             left = QUIET;
         }
+    }
+    count
+}
+
+/// Puts the outgoing setting back, for a process without the app. `quiet` waits
+/// and gives the change count, and `count` gives it at once.
+pub fn restore_outgoing(
+    gates: &Gates,
+    mut quiet: impl FnMut() -> isize,
+    count: impl Fn() -> isize,
+) -> Result<ResetOutcome, Error> {
+    let outgoing = macos::Direction::Outgoing;
+    if gates.gate(outgoing) == Gate::Open {
+        return gates.reset(outgoing);
+    }
+    let mut first = None;
+    loop {
+        let last = quiet();
+        let outcome = gates.reset(outgoing)?;
+        let first = *first.get_or_insert(outcome);
+        if count() == last || gates.gate(outgoing) == Gate::Closed {
+            return Ok(first);
+        }
+        // A copy came at the same moment. Close, and wait again. If this fails,
+        // the next round still puts back what it wrote.
+        let _ = gates.set(outgoing, Gate::Closed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::*;
+
+    #[test]
+    fn a_copy_at_the_moment_of_the_restore_starts_the_wait_again() {
+        let outgoing = macos::Direction::Outgoing;
+        let gates = Gates::with_domains(
+            "io.github.geiserx.pastegate.test.restore-gates",
+            "io.github.geiserx.pastegate.test.restore-journal",
+        );
+        gates.set(outgoing, Gate::Closed).unwrap();
+        // The second count comes from a copy after the first wait.
+        let copies = Cell::new(1);
+        let waits = RefCell::new(Vec::new());
+        let quiet = || {
+            waits.borrow_mut().push(gates.gate(outgoing));
+            copies.get()
+        };
+        let count = || {
+            if waits.borrow().len() == 1 {
+                copies.set(2);
+            }
+            copies.get()
+        };
+        let outcome = restore_outgoing(&gates, quiet, count);
+        assert_eq!(outcome, Ok(ResetOutcome::Removed));
+        assert_eq!(*waits.borrow(), [Gate::Closed, Gate::Closed]);
+        assert_eq!(gates.gate(outgoing), Gate::Open);
+        assert_eq!(gates.reset(outgoing), Ok(ResetOutcome::NothingToDo));
     }
 }

@@ -194,8 +194,16 @@ policy = "manual"
                     for panel in &ui.prompts {
                         let focus = panel.panel.isKeyWindow();
                         println!("prompt has the focus: {focus}");
-                        panel.close();
                     }
+                    let (first, second) = (ui.prompts[0].prompt.id, ui.prompts[1].prompt.id);
+                    let top = |ui: &ui::Ui| {
+                        let frame = ui.prompts.last().expect("a prompt").panel.frame();
+                        frame.origin.y + frame.size.height
+                    };
+                    let before = top(ui);
+                    ui.close_prompt(first);
+                    println!("the second prompt moved up: {}", top(ui) > before);
+                    ui.close_prompt(second);
                     let app = NSApplication::sharedApplication(mtm);
                     println!("app is active: {}", app.isActive());
                     ui.open_settings();
@@ -394,12 +402,15 @@ policy = "manual"
             incoming: Side {
                 policy: Some("always".to_owned()),
                 window_ends_ms: Some(clock::now().wall.0 + 9 * 60_000),
+                can_cross: true,
                 waiting: None,
             },
             outgoing: Side {
                 policy: Some("manual".to_owned()),
                 window_ends_ms: None,
+                can_cross: true,
                 waiting: Some(Waiting {
+                    copy: 1,
                     wait: Wait::Command,
                     kind: "text".to_owned(),
                     bytes: Some(1234),

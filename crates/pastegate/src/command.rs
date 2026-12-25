@@ -38,14 +38,26 @@ pub enum Command {
         direction: Option<Direction>,
     },
     /// Shares the outgoing copy that waits under `manual`.
-    Share,
+    Share {
+        /// Only this copy, see [`Waiting::copy`](crate::status::Waiting::copy).
+        /// `None` means the one that waits.
+        #[serde(default)]
+        copy: Option<u64>,
+    },
     /// Lets the incoming copy in that waits under `manual`.
-    Accept,
+    Accept {
+        /// As for `Share`.
+        #[serde(default)]
+        copy: Option<u64>,
+    },
     /// Drops a copy that waits.
     Cancel {
         /// In this direction, or in both.
         #[serde(serialize_with = "write_directions")]
         direction: Option<Direction>,
+        /// As for `Share`.
+        #[serde(default)]
+        copy: Option<u64>,
     },
     /// Stops, and puts Universal Clipboard back as it was found.
     Pause,
@@ -109,9 +121,13 @@ mod tests {
                 minutes: 5,
             },
             Command::End { direction: None },
-            Command::Share,
-            Command::Accept,
-            Command::Cancel { direction: None },
+            Command::Share { copy: None },
+            Command::Share { copy: Some(7) },
+            Command::Accept { copy: Some(7) },
+            Command::Cancel {
+                direction: None,
+                copy: None,
+            },
             Command::Pause,
             Command::Resume,
             Command::Reset,

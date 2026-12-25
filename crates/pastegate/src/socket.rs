@@ -78,6 +78,7 @@ fn read_command(stream: &UnixStream) -> io::Result<Command> {
 }
 
 fn carry_out(command: Command, messages: &Sender<Message>) -> Answer {
+    let late = || Err("PasteGate did not answer in time".to_owned());
     let gone = || Err("PasteGate is quitting".to_owned());
     let result = if command == Command::Status {
         Ok(String::new())
@@ -89,7 +90,7 @@ fn carry_out(command: Command, messages: &Sender<Message>) -> Answer {
         } else {
             receiver
                 .recv_timeout(ANSWER_TIME)
-                .unwrap_or_else(|_| Err("PasteGate did not answer in time".to_owned()))
+                .unwrap_or_else(|_| late())
         }
     };
     let (sender, receiver) = channel();
@@ -97,6 +98,12 @@ fn carry_out(command: Command, messages: &Sender<Message>) -> Answer {
         drop(sender.send(status));
     })));
     let status = receiver.recv_timeout(READ_TIME).ok();
+    // Any other command did its work, so there the state is only an extra.
+    let result = if command == Command::Status && status.is_none() {
+        late()
+    } else {
+        result
+    };
     let (ok, message) = match result {
         Ok(message) => (true, message),
         Err(message) => (false, message),
@@ -179,7 +186,12 @@ mod tests {
         assert!(answer.ok);
         assert_eq!(answer.message, "paused");
         assert_eq!(answer.status, Some(sample()));
-        assert!(!ask(&path, Command::Share).unwrap().unwrap().ok);
+        assert!(
+            !ask(&path, Command::Share { copy: None })
+                .unwrap()
+                .unwrap()
+                .ok
+        );
 
         // Something that is not a command.
         let mut stream = UnixStream::connect(&path).unwrap();
@@ -187,5 +199,14 @@ mod tests {
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
         assert!(line.contains("\"ok\":false"), "{line}");
+    }
+
+    #[test]
+    fn a_status_that_does_not_come_is_a_failure() {
+        // Nobody reads the messages.
+        let (messages, _inbox) = channel();
+        let answer = carry_out(Command::Status, &messages);
+        assert!(!answer.ok && answer.status.is_none(), "{answer:?}");
+        assert!(answer.message.contains("did not answer"), "{answer:?}");
     }
 }
