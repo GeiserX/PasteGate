@@ -205,7 +205,6 @@ struct Share {
 #[derive(Debug, Clone)]
 struct Stuck {
     arrival: Change,
-    earlier: Option<Snapshot>,
     retry_at: Mono,
 }
 
@@ -296,7 +295,8 @@ pub struct Controller<M, S> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Running {
-    Share,
+    /// Over the copy with this change count.
+    Share(isize),
     Deliver,
     /// The item is on the clipboard already, and the job has not ended yet.
     Delivered,
@@ -388,7 +388,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                     self.write = None;
                 }
                 self.done(now, running, outcome);
-                if running == Some(Running::Share) {
+                if matches!(running, Some(Running::Share(_))) {
                     // It may have failed to close the gate.
                     self.set_gates();
                 }
@@ -458,11 +458,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             && let Some(stuck) = self.stuck.take_if(|stuck| stuck.retry_at <= now.mono)
         {
             // It was read or refused at the first try, so now it only has to go.
-            self.jobs.push_front(Job::TakeOff {
-                arrival: stuck.arrival,
-                earlier: stuck.earlier,
-                keep: false,
-            });
+            self.take_off(stuck.arrival, false);
         }
         self.finish_suspend(now);
         self.start_job(now);
@@ -491,7 +487,13 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                     });
                 }
                 // Over a newer copy it writes nothing.
-                Job::TakeOff { arrival, .. } if arrival.count == self.last.count => {
+                Job::TakeOff {
+                    arrival, earlier, ..
+                } if arrival.count == self.last.count => {
+                    // Only what was there right before it goes back. The job
+                    // that ran when it arrived has told by now what it wrote.
+                    self.earlier.take_if(|(at, _)| *at != arrival.count - 1);
+                    *earlier = self.earlier.as_ref().map(|(_, content)| content.clone());
                     self.write = Some(Write {
                         over: arrival.count,
                         what: Writing::PutBack,
@@ -514,7 +516,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             && (self.write.is_none() || !self.is_unsettled())
             && let Some(share) = self.share.take()
         {
-            self.running = Some(Running::Share);
+            self.running = Some(Running::Share(share.count));
             self.write = Some(Write {
                 over: share.count,
                 what: Writing::Same,
@@ -556,14 +558,6 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         match change.origin {
             Origin::Own => {}
             Origin::Remote => {
-                if self
-                    .earlier
-                    .as_ref()
-                    .is_some_and(|(at, _)| *at != change.count - 1)
-                {
-                    // Something else was there since, and nobody read it.
-                    self.earlier = None;
-                }
                 self.arrived(now, change);
             }
             Origin::Local => {
@@ -603,7 +597,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
 
     /// PasteGate itself wrote the copy with this change count.
     fn landed(&mut self, now: Now, count: isize, is_empty: bool) {
-        if self.running == Some(Running::Share)
+        if matches!(self.running, Some(Running::Share(_)))
             && self
                 .write
                 .as_ref()
@@ -655,7 +649,6 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         match change.origin {
             Origin::Own => self.read_again(),
             Origin::Remote => {
-                self.earlier = None;
                 self.arrived(now, change);
             }
             Origin::Local => self.copied(now, change),
@@ -759,19 +752,24 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             Outcome::Read(count, content) => self.read(now, count, content),
             Outcome::TakenOff {
                 arrival,
-                earlier,
                 item,
                 put_back,
             } => {
                 let count = arrival.count;
-                self.taken_off(now, arrival, earlier, put_back);
+                self.taken_off(now, arrival, put_back);
                 if let Some(item) = item {
                     self.kept(now, count, item);
                 }
             }
             Outcome::Shared(ShareReport { written, exposed }) => {
                 match &written {
-                    Ok(written) => self.wrote(now, written.count),
+                    Ok(written) => {
+                        self.wrote(now, written.count);
+                        if let Some(Running::Share(over)) = running {
+                            // Also when the next copy was reported before this.
+                            self.same_copy(over, written.count);
+                        }
+                    }
                     Err(Error::Changed) => {}
                     Err(error) => {
                         self.notice = Some(format!("The copy was not shared: {}.", why(error)));
@@ -782,7 +780,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 }
             }
             Outcome::MarksChanged(change) => {
-                self.told = None;
+                if change.count == self.last.count {
+                    self.told = None;
+                }
                 self.looked(now, change);
             }
             // The newer copy is reported on its own.
@@ -869,7 +869,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         match content {
             Ok(content) => {
                 let facts = facts::of_snapshot(&content);
-                if count == self.last.count && self.needs_earlier() {
+                // Also under an arrival that was reported first.
+                let is_newest = self.earlier.as_ref().is_none_or(|(at, _)| *at < count);
+                if is_newest && self.needs_earlier() {
                     self.earlier = Some((count, content.clone()));
                 }
                 if let Some(held) = &mut self.held.outgoing
@@ -902,19 +904,17 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         self.feed(now, Event::Described { id, item: facts });
     }
 
-    fn taken_off(
-        &mut self,
-        now: Now,
-        arrival: Change,
-        earlier: Option<Snapshot>,
-        put_back: Result<PutBack, Error>,
-    ) {
+    fn taken_off(&mut self, now: Now, arrival: Change, put_back: Result<PutBack, Error>) {
         match put_back {
             Ok(PutBack::Earlier(written)) => {
                 self.wrote(now, written.count);
                 self.removal_is_over();
             }
-            Ok(PutBack::NewerCopy) => self.removal_is_over(),
+            Ok(PutBack::NewerCopy) => {
+                // If that one must go too, the same content goes back.
+                self.same_copy(arrival.count - 1, arrival.count);
+                self.removal_is_over();
+            }
             Err(Error::WriteStillRunning) => {
                 // Without it, the item left before the job said so.
                 if self.write.is_some() {
@@ -929,7 +929,6 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 self.failed_removals += 1;
                 self.stuck = Some(Stuck {
                     arrival,
-                    earlier,
                     retry_at: later(now.mono, wait.min(RETRY_AT_LEAST_EVERY)),
                 });
                 self.problems.insert(
@@ -1281,12 +1280,18 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     }
 
     /// Goes before every other job, because the item can be pasted until then.
+    /// Only an older removal goes first, because it tells what goes back.
     fn take_off(&mut self, arrival: Change, keep: bool) {
-        self.jobs.push_front(Job::TakeOff {
-            arrival,
-            earlier: self.earlier.as_ref().map(|(_, content)| content.clone()),
-            keep,
-        });
+        let is_removal = |job: &&Job| matches!(job, Job::TakeOff { .. });
+        let place = self.jobs.iter().take_while(is_removal).count();
+        self.jobs.insert(
+            place,
+            Job::TakeOff {
+                arrival,
+                earlier: None,
+                keep,
+            },
+        );
     }
 
     // ---- The gates ----
@@ -1338,7 +1343,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             return;
         }
         let found = self.mac.gates();
-        if self.running != Some(Running::Share) {
+        if !matches!(self.running, Some(Running::Share(_))) {
             let mut closed = Ok(());
             if found.outgoing != Gate::Closed {
                 closed = self.mac.set_gate(Direction::Outgoing, Gate::Closed);

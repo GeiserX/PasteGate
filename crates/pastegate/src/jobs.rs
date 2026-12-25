@@ -25,7 +25,8 @@ pub enum Job {
     TakeOff {
         /// The item.
         arrival: Change,
-        /// What was on the clipboard before it.
+        /// What was on the clipboard before it. The controller fills it in when
+        /// the job starts, because the job before it can still tell.
         earlier: Option<Snapshot>,
         /// Read it first, because it may be delivered later. An item that must
         /// not cross is never downloaded.
@@ -60,8 +61,6 @@ pub enum Outcome {
     TakenOff {
         /// The item.
         arrival: Change,
-        /// What the job had to put back.
-        earlier: Option<Snapshot>,
         /// Its content, if it was read.
         item: Option<Result<Snapshot, Error>>,
         /// What is there instead.
@@ -129,7 +128,6 @@ pub fn perform(job: Job, clipboard: &Clipboard, gates: &Gates) -> Outcome {
             };
             Outcome::TakenOff {
                 arrival,
-                earlier,
                 item,
                 put_back,
             }

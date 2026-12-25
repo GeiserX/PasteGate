@@ -69,6 +69,15 @@ pub struct Written {
     pub count: isize,
 }
 
+/// A write of this process.
+#[derive(Clone, Copy)]
+struct OwnWrite {
+    count: isize,
+    size: u64,
+    /// The content got there. Otherwise the write only cleared the clipboard.
+    landed: bool,
+}
+
 /// A clipboard. Clones share the memory of which changes are their own.
 #[derive(Clone)]
 pub struct Clipboard {
@@ -76,7 +85,7 @@ pub struct Clipboard {
     /// Taken for every use of the AppKit object except the change count. A read
     /// keeps it for as long as a download takes.
     turn: Arc<Mutex<()>>,
-    own: Arc<Mutex<VecDeque<(isize, u64)>>>,
+    own: Arc<Mutex<VecDeque<OwnWrite>>>,
     last_access: Arc<Mutex<Access>>,
     /// The last change count and when it was first seen.
     seen: Arc<Mutex<Option<(isize, Instant)>>>,
@@ -230,12 +239,12 @@ impl Clipboard {
                 // Asked after the types, because reading them can be slow and a
                 // write of ours holds this lock. So the types can come from the
                 // middle of that write. It is complete now, so read them again.
-                let own_write = self.own().iter().copied().find(|(have, _)| *have == count);
+                let own_write = self.own().iter().copied().find(|own| own.count == count);
                 if own_write.is_some() {
                     types = read_types();
                 }
                 if pasteboard.changeCount() == count {
-                    let before = |(have, size): &(isize, u64)| *have == count - 1 && *size > 0;
+                    let before = |own: &OwnWrite| own.count == count - 1 && own.landed;
                     let after_own = self.own().iter().any(before);
                     break (count, types, own_write, after_own);
                 }
@@ -251,7 +260,7 @@ impl Clipboard {
                 origin,
                 kind: kind_of(&types),
                 marks: marks_of(&types),
-                size: own_write.map(|(_, size)| size),
+                size: own_write.map(|own| own.size),
                 source_app: (origin == Origin::Local).then(app_in_front).flatten(),
                 types,
                 after_own,
@@ -332,28 +341,31 @@ impl Clipboard {
             return Err(Error::Changed);
         }
         let count = pasteboard.clearContents();
-        if own.len() == REMEMBERED_WRITES {
-            own.pop_front();
-        }
-        own.push_back((count, snapshot.size()));
         #[cfg(test)]
         thread::sleep(self.write_gap_for_test);
         let write = || pasteboard.writeObjects(&NSArray::from_retained_slice(&objects));
         #[cfg(test)]
         let write = || !self.refuse_writes_for_test && write();
-        if objects.is_empty() || write() {
+        let written = if objects.is_empty() || write() {
             Ok(Written { count })
         } else if pasteboard.changeCount() != count {
             Err(Error::Changed)
         } else {
-            // It is ours, but it has no content.
-            own.pop_back();
-            own.push_back((count, 0));
             Err(Error::WriteRefused)
+        };
+        let landed = written.is_ok();
+        if own.len() == REMEMBERED_WRITES {
+            own.pop_front();
         }
+        own.push_back(OwnWrite {
+            count,
+            size: if landed { snapshot.size() } else { 0 },
+            landed,
+        });
+        written
     }
 
-    fn own(&self) -> MutexGuard<'_, VecDeque<(isize, u64)>> {
+    fn own(&self) -> MutexGuard<'_, VecDeque<OwnWrite>> {
         lock(&self.own)
     }
 
@@ -620,6 +632,39 @@ mod tests {
         assert_eq!((refused.origin, refused.types), (Origin::Own, vec![]));
         app.write(&text("three")).unwrap();
         assert!(!clipboard.current().after_own, "nothing of ours was there");
+    }
+
+    #[test]
+    fn a_write_without_bytes_is_still_our_write() {
+        let clipboard = TestClipboard::new();
+        for content in [text(""), Snapshot::new(Vec::new())] {
+            clipboard.write(&content).unwrap();
+            clipboard.other_app().write(&text("next")).unwrap();
+            assert!(clipboard.current().after_own);
+        }
+    }
+
+    #[test]
+    fn a_write_that_another_app_ends_halfway_is_not_our_write() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.pause_inside_writes(Duration::from_millis(300));
+        // macOS refuses the content of a write that is no longer the last one.
+        clipboard.refuse_writes(true);
+        let before = clipboard.count();
+        let written = thread::scope(|scope| {
+            scope.spawn(|| {
+                while clipboard.count() == before {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // Another app does not wait for our lock.
+                clipboard.offer_slowly(&[], Duration::ZERO);
+            });
+            clipboard.write(&text("own"))
+        });
+        assert_eq!(written, Err(Error::Changed));
+        let change = clipboard.current();
+        assert_eq!((change.count, change.origin), (before + 2, Origin::Local));
+        assert!(!change.after_own, "our content was never there");
     }
 
     #[test]
