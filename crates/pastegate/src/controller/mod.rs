@@ -261,7 +261,7 @@ pub struct Controller<M, S> {
     resets: Vec<Reply>,
     /// While it stops: when the clipboard is quiet long enough.
     restore_at: Option<Mono>,
-    /// While it stops: since when work on the clipboard holds it up.
+    /// While it quits: since when work on the clipboard holds it up.
     writing_since: Option<Mono>,
     /// While it stops: since when macOS does not take a setting back.
     failing_since: Option<Mono>,
@@ -445,10 +445,12 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             return;
         }
         if matches!(self.jobs.front(), Some(Job::Deliver { .. }))
-            && (self.mac.count() > self.last.count || (self.late_put_back && self.mac.is_writing()))
+            && (self.mac.is_writing() || self.mac.count() > self.last.count)
         {
-            // Something is there that nobody has looked at yet, or comes soon. It
-            // is reported, and that decides whether the item still goes there.
+            // Something is there that nobody has looked at yet, or a late write
+            // of ours still comes. It is reported, and that decides whether the
+            // item still goes there. The writes are asked about first, so the
+            // count knows each one that ended.
             return;
         }
         if let Some(mut job) = self.jobs.pop_front() {
@@ -499,6 +501,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             }
             return;
         }
+        // A late put-back writes only over the incoming copy, so it is off.
+        self.late_put_back = false;
         self.overtake();
         if self.state != State::Running {
             return;
@@ -1286,8 +1290,13 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             self.writing_since = None;
             return false;
         }
+        if self.state != State::Quitting {
+            // A pause has no limit, and its time does not count for a quit.
+            self.writing_since = None;
+            return true;
+        }
         let since = *self.writing_since.get_or_insert(now.mono);
-        self.state != State::Quitting || now.mono < later(since, LONGEST_WRITE)
+        now.mono < later(since, LONGEST_WRITE)
     }
 
     /// Puts the settings back when no copy can leak by it: the last one is old
