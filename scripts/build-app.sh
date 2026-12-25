@@ -23,7 +23,8 @@ done
 
 app="$out/PasteGate.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp crates/pastegate/assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/pastegate"
 
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -37,6 +38,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<string>PasteGate</string>
 	<key>CFBundleExecutable</key>
 	<string>pastegate</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleInfoDictionaryVersion</key>

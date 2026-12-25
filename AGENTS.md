@@ -10,6 +10,7 @@ request when the behaviour changes.
 - `crates/pastegate-macos`: the clipboard and the two gates of Universal Clipboard.
 - `crates/pastegate`: the menu bar app and the `pastegate` command, in one binary.
 - `scripts/build-app.sh`: builds `PasteGate.app` for Apple silicon and Intel, signed ad hoc.
+- `scripts/render-images.sh`: renders the app icon and the social preview from `docs/images/icon.svg` and `banner.svg`.
 
 ## Build and test
 
