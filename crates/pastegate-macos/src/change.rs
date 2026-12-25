@@ -83,6 +83,10 @@ pub struct Change {
     pub source_app: Option<AppId>,
     /// Every content type on the clipboard.
     pub types: Vec<String>,
+    /// Whether the copy right before this one was a write of this process. A
+    /// [`Watcher`](crate::Watcher) can miss that one, when this one came soon
+    /// after it. A refused write does not count.
+    pub after_own: bool,
 }
 
 pub(crate) fn is_remote(types: &[String]) -> bool {

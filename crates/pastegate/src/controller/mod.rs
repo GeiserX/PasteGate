@@ -18,8 +18,8 @@ use pastegate_core::{
     Kind, Mono, Now, PerDirection, Policy, Preset, Reason, StateFile, Window, WindowLength,
 };
 use pastegate_macos::{
-    Access, Change, Error, Gate, GateStatus, Marks, Origin, PutBack, QUIET_TIME, Sharing, Snapshot,
-    Withdrawal,
+    Access, Change, Error, Gate, GateStatus, Marks, Origin, PutBack, QUIET_TIME, ShareReport,
+    Sharing, Snapshot, Withdrawal,
 };
 
 use crate::command::Command;
@@ -213,6 +213,9 @@ struct Stuck {
 #[derive(Debug, Clone, Copy)]
 struct Last {
     count: isize,
+    /// Where it came from. `None` while nobody has looked at it, and when it
+    /// left the clipboard empty.
+    origin: Option<Origin>,
     /// Seen up to one watcher interval after it was made.
     at: Mono,
 }
@@ -222,7 +225,7 @@ struct Last {
 /// macOS can also make it wait until long after that.
 #[derive(Debug, Clone)]
 struct Write {
-    /// The change count that it replaces. It lands as the next one or never.
+    /// The change count that it replaces.
     over: isize,
     what: Writing,
 }
@@ -231,10 +234,8 @@ struct Write {
 enum Writing {
     /// The clipboard from before an incoming copy.
     PutBack,
-    /// The copy that is there already, to share it.
+    /// The copy that is there already, to share it or to take it back.
     Same,
-    /// An exposed copy, taken back.
-    Exposed(Change),
     /// An incoming item.
     Delivery(Snapshot),
 }
@@ -337,6 +338,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             // Nobody knows when the last copy was made. Now is the safe answer.
             last: Last {
                 count: isize::MIN,
+                origin: None,
                 at: now.mono,
             },
             told: None,
@@ -378,6 +380,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             Some(Message::Changed(change)) => self.changed(now, change),
             Some(Message::Done(outcome)) => {
                 let running = self.running.take();
+                if outcome.wrote_nothing() {
+                    self.write = None;
+                }
                 self.done(now, running, outcome);
                 if running == Some(Running::Share) {
                     // It may have failed to close the gate.
@@ -532,19 +537,15 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     // ---- What is on the clipboard ----
 
     fn changed(&mut self, now: Now, change: Change) {
-        let before = self.last.count;
-        let is_new = change.count > before;
-        if is_new {
-            self.last = Last {
-                count: change.count,
-                at: now.mono,
-            };
-            self.settling = None;
-            self.removal_is_over();
+        if change.count <= self.last.count {
+            return;
         }
-        // Also when a pause counted this change already.
-        self.settle_write(now, change.count, change.origin);
-        if !is_new || change.origin == Origin::Own {
+        self.last.count = change.count;
+        self.last.at = now.mono;
+        self.settling = None;
+        self.removal_is_over();
+        self.observe(now, &change);
+        if change.origin == Origin::Own {
             return;
         }
         self.overtake();
@@ -554,7 +555,12 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         match change.origin {
             Origin::Own => {}
             Origin::Remote => {
-                if self.earlier.as_ref().is_some_and(|(at, _)| *at != before) {
+                if self
+                    .earlier
+                    .as_ref()
+                    .is_some_and(|(at, _)| *at != change.count - 1)
+                {
+                    // Something else was there since, and nobody read it.
                     self.earlier = None;
                 }
                 self.arrived(now, change);
@@ -565,13 +571,38 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         }
     }
 
-    /// The clipboard has this change count now. That ends our write over an
-    /// earlier one: it landed, or something else came first.
-    fn settle_write(&mut self, now: Now, count: isize, origin: Origin) {
+    /// Notes who wrote what is there. That also ends our write over an earlier
+    /// copy: it landed, or something else came first.
+    fn observe(&mut self, now: Now, change: &Change) {
+        let is_empty = change.types.is_empty();
+        self.last.origin = (!is_empty).then_some(change.origin);
+        if change.after_own {
+            // The watcher may have missed it.
+            self.landed(now, change.count - 1, false);
+        }
+        if change.origin == Origin::Own {
+            self.landed(now, change.count, is_empty);
+        } else {
+            self.write.take_if(|write| change.count > write.over);
+        }
+    }
+
+    /// PasteGate itself wrote the copy with this change count.
+    fn landed(&mut self, now: Now, count: isize, is_empty: bool) {
+        if self.running == Some(Running::Share)
+            && self
+                .write
+                .as_ref()
+                .is_some_and(|write| count != write.over + 1)
+        {
+            // The job can also have taken back an exposed copy. Its end tells.
+            return;
+        }
         let Some(write) = self.write.take_if(|write| count > write.over) else {
             return;
         };
-        if origin != Origin::Own || count != write.over + 1 {
+        if is_empty && !(matches!(write.what, Writing::PutBack) && self.earlier.is_none()) {
+            // macOS refused the content after the clipboard was cleared.
             return;
         }
         match write.what {
@@ -579,12 +610,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 Some((at, _)) => self.same_copy(at, count),
                 None => self.drop_outgoing(now),
             },
-            Writing::Same => self.same_copy(write.over, count),
-            Writing::Exposed(mut change) => {
-                change.count = count;
-                if self.state == State::Running {
-                    self.copied(now, change);
-                }
+            Writing::Same => {
+                self.same_copy(write.over, count);
+                self.read_again();
             }
             Writing::Delivery(item) => {
                 if self.running == Some(Running::Deliver) {
@@ -600,7 +628,12 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         if change.count > self.last.count {
             return self.changed(now, change);
         }
-        if self.state != State::Running || change.count < self.last.count {
+        if change.count < self.last.count {
+            return;
+        }
+        // A pause counts a change before anybody looks at it.
+        self.observe(now, &change);
+        if self.state != State::Running {
             return;
         }
         if let Some((seen, _)) = self.settling.take() {
@@ -608,7 +641,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             change.source_app = seen.source_app;
         }
         match change.origin {
-            Origin::Own => {}
+            Origin::Own => self.read_again(),
             Origin::Remote => {
                 self.earlier = None;
                 self.arrived(now, change);
@@ -724,26 +757,15 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                     self.kept(now, count, item);
                 }
             }
-            Outcome::Shared { content, report } => {
-                match report.written {
-                    Ok(written) => {
-                        self.wrote(now, written.count);
-                        if self.last.count == written.count && self.needs_earlier() {
-                            self.earlier = Some((written.count, content));
-                        }
-                    }
+            Outcome::Shared(ShareReport { written, exposed }) => {
+                match &written {
+                    Ok(written) => self.wrote(now, written.count),
                     Err(Error::Changed) => {}
                     Err(error) => {
-                        if error == Error::WriteStillRunning
-                            && let Some(write) = &self.write
-                            && self.needs_earlier()
-                        {
-                            self.earlier = Some((write.over, content));
-                        }
-                        self.notice = Some(format!("The copy was not shared: {}.", why(&error)));
+                        self.notice = Some(format!("The copy was not shared: {}.", why(error)));
                     }
                 }
-                if let Some(exposed) = report.exposed {
+                if let Some(exposed) = exposed {
                     self.exposed(now, exposed.change, exposed.withdrawn);
                 }
             }
@@ -805,14 +827,30 @@ impl<M: Mac, S: Screen> Controller<M, S> {
 
     /// PasteGate itself changed the clipboard.
     fn wrote(&mut self, now: Now, count: isize) {
-        self.last = Last {
-            count: self.last.count.max(count),
-            at: now.mono,
-        };
+        self.last.count = self.last.count.max(count);
+        self.last.at = now.mono;
         if self.last.count == count {
+            self.last.origin = Some(Origin::Own);
             self.told = Some(count);
         }
-        self.settle_write(now, count, Origin::Own);
+        self.landed(now, count, false);
+    }
+
+    /// Reads what is on the clipboard if it can be needed and is not known. A
+    /// read of the same copy under an earlier count finds nothing.
+    fn read_again(&mut self) {
+        let count = self.last.count;
+        // It can be one that must not cross, and that is still there.
+        if self.last.origin == Some(Origin::Remote) {
+            return;
+        }
+        let is_known = self.earlier.as_ref().is_some_and(|(at, _)| *at == count);
+        let is_waiting = self.held.outgoing.as_ref().is_some_and(|held| {
+            held.change.count == count && matches!(held.place, Place::Clipboard)
+        });
+        if self.state == State::Running && (is_waiting || !is_known && self.needs_earlier()) {
+            self.jobs.push_back(Job::Read(count));
+        }
     }
 
     fn read(&mut self, now: Now, count: isize, content: Result<Snapshot, Error>) {
@@ -947,6 +985,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     /// Somebody made a copy while the outgoing gate was open for another one.
     /// Taking it back ends the offer, but a device that read it keeps it.
     fn exposed(&mut self, now: Now, mut change: Change, withdrawn: Result<Withdrawal, Error>) {
+        // The share wrote before that copy, or it never will.
+        self.write = None;
         self.overtake();
         let after = match &withdrawn {
             Ok(Withdrawal::Rewritten { .. }) => "PasteGate took it back".to_owned(),
@@ -958,19 +998,21 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             Topic::Leak,
             format!("A copy made during a share may have reached your other devices. {after}."),
         );
-        let mut is_late = false;
         match withdrawn {
-            Ok(Withdrawal::Rewritten { written, .. }) => change.count = written.count,
+            Ok(Withdrawal::Rewritten { written, .. }) => {
+                change.count = written.count;
+            }
             // The newer one is reported on its own.
             Ok(Withdrawal::Replaced) => return,
             Err(Error::WriteStillRunning) => {
-                let next = change.count + 1;
-                let is_copy = self.settling.is_some() || self.told == Some(next);
-                if self.last.count == next && !is_copy {
+                if self.last.origin == Some(Origin::Own) && self.last.count > change.count {
                     // It landed before the job said so.
-                    change.count = next;
-                } else {
-                    is_late = true;
+                    change.count = self.last.count;
+                } else if self.last.count <= change.count {
+                    self.write = Some(Write {
+                        over: change.count,
+                        what: Writing::Same,
+                    });
                 }
             }
             Err(_) => {}
@@ -979,14 +1021,9 @@ impl<M: Mac, S: Screen> Controller<M, S> {
             // A newer one was reported already, and that one is decided.
             return;
         }
-        if is_late {
-            self.write = Some(Write {
-                over: change.count,
-                what: Writing::Exposed(change.clone()),
-            });
-        }
         self.last = Last {
             count: change.count,
+            origin: Some(change.origin),
             at: now.mono,
         };
         self.settling = None;
@@ -1098,6 +1135,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 Effect::WindowsChanged(windows) => {
                     self.save_windows(windows);
                     self.set_gates();
+                    self.read_again();
                 }
                 Effect::ShowConfigError(error) => {
                     self.problems.insert(
@@ -1414,6 +1452,7 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 if count > self.last.count {
                     self.last = Last {
                         count,
+                        origin: None,
                         at: now.mono,
                     };
                 }
@@ -1597,6 +1636,8 @@ impl<M: Mac, S: Screen> Controller<M, S> {
         }
         self.feed(now, Event::ConfigLoaded(loaded.map(|loaded| loaded.config)));
         self.set_gates();
+        // The old settings may not have needed it.
+        self.read_again();
     }
 
     /// The content of a waiting copy, for a user who asks to see it.

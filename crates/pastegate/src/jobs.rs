@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use pastegate_macos::{
-    Change, Clipboard, Error, Gates, Marks, Origin, PutBack, ReadOptions, ShareReport, Snapshot,
-    Written,
+    Change, Clipboard, Error, Gate, Gates, Marks, Origin, PutBack, ReadOptions, ShareReport,
+    Snapshot, Written,
 };
 
 use crate::facts;
@@ -68,12 +68,7 @@ pub enum Outcome {
         put_back: Result<PutBack, Error>,
     },
     /// The copy was shared.
-    Shared {
-        /// The content.
-        content: Snapshot,
-        /// How it went.
-        report: ShareReport,
-    },
+    Shared(ShareReport),
     /// The copy got other marks after it was allowed, so it was not shared.
     MarksChanged(Change),
     /// The copy was not shared.
@@ -87,6 +82,25 @@ pub enum Outcome {
         /// How it went.
         written: Result<Written, Error>,
     },
+}
+
+impl Outcome {
+    /// Whether a share or a delivery ended without a write that landed or can
+    /// still land.
+    pub fn wrote_nothing(&self) -> bool {
+        match self {
+            Self::Shared(ShareReport { written, .. }) | Self::Delivered { written, .. } => {
+                !matches!(written, Ok(_) | Err(Error::WriteStillRunning))
+            }
+            // The gate did not close after the write.
+            Self::NotShared(Error::GateNotConfirmed {
+                wanted: Gate::Closed,
+                ..
+            }) => false,
+            Self::NotShared(_) | Self::MarksChanged(_) | Self::Promised => true,
+            Self::Looked(_) | Self::Read(..) | Self::TakenOff { .. } => false,
+        }
+    }
 }
 
 /// Does one job. This can take as long as a download.
@@ -152,7 +166,7 @@ fn share(
         return Outcome::Promised;
     }
     match clipboard.share(gates, count, &content, options) {
-        Ok(report) => Outcome::Shared { content, report },
+        Ok(report) => Outcome::Shared(report),
         Err(error) => Outcome::NotShared(error),
     }
 }
@@ -163,7 +177,7 @@ mod tests {
 
     use objc2_app_kit::NSPasteboard;
     use objc2_foundation::NSString;
-    use pastegate_macos::{Direction, Gate, Item};
+    use pastegate_macos::{Direction, Item};
 
     use super::*;
 
@@ -238,7 +252,7 @@ mod tests {
             count: copy.count,
             marks: copy.marks,
         });
-        let Outcome::Shared { report, .. } = done else {
+        let Outcome::Shared(report) = done else {
             panic!("{done:?}");
         };
         assert!(report.written.is_ok());

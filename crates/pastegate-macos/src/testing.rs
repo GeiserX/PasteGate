@@ -131,6 +131,11 @@ impl TestClipboard {
         self.0.write_delay_for_test = delay;
     }
 
+    /// macOS clears the clipboard for a write, and then refuses the content.
+    pub fn refuse_writes(&mut self, refuse: bool) {
+        self.0.refuse_writes_for_test = refuse;
+    }
+
     /// Every write waits between clearing the clipboard and filling it.
     pub fn pause_inside_writes(&mut self, pause: Duration) {
         self.0.write_gap_for_test = pause;

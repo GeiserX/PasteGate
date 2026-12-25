@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 
 use pastegate_core::Wall;
-use pastegate_macos::{self as macos, Exposed, Item as Content, ShareReport, Written};
+use pastegate_macos::{self as macos, Exposed, Item as Content, Written};
 
 use super::*;
 use crate::command::POLICIES;
@@ -29,6 +29,7 @@ struct World {
     ms: u64,
     count: isize,
     origin: Origin,
+    after_own: bool,
     content: Snapshot,
     changed_at: u64,
     changed_before: u64,
@@ -55,8 +56,13 @@ struct World {
     lands_after_a_question: bool,
     /// Too many earlier writes wait, so no new one starts.
     writes_full: bool,
-    /// What the running share writes.
-    shared: Option<Snapshot>,
+    /// How the write of the running share ended, if it did not have to wait.
+    shared: Option<Result<Written, Error>>,
+    /// Another app copies in the few microseconds between the last check of the
+    /// next write and the write itself.
+    copy_in_the_gap: bool,
+    /// macOS clears the clipboard for the next write, and then refuses it.
+    refuses: bool,
     /// How taking back an exposed copy ends, if not with a new write.
     withdrawal: Option<Result<Withdrawal, Error>>,
     /// A share never ends, because the write in it hangs.
@@ -78,6 +84,7 @@ struct World {
     /// What the phone really got. The daemon loses offers that come too soon.
     on_phone: BTreeSet<String>,
     downloads: usize,
+    reads: usize,
     news: VecDeque<Message>,
     reported: isize,
     prompts: Vec<Prompt>,
@@ -103,6 +110,7 @@ impl World {
             ms: 1_000_000,
             count: 7,
             origin: Origin::Local,
+            after_own: false,
             content: Snapshot::new(Vec::new()),
             changed_at: 0,
             changed_before: 0,
@@ -128,6 +136,8 @@ impl World {
             lands_after_a_question: false,
             writes_full: false,
             shared: None,
+            copy_in_the_gap: false,
+            refuses: false,
             withdrawal: None,
             share_hangs: false,
             delivery_waits: 0,
@@ -140,6 +150,7 @@ impl World {
             seen: BTreeSet::new(),
             on_phone: BTreeSet::new(),
             downloads: 0,
+            reads: 0,
             news: VecDeque::new(),
             reported: 0,
             prompts: Vec::new(),
@@ -152,10 +163,24 @@ impl World {
 
     fn put(&mut self, origin: Origin, content: Snapshot) -> isize {
         self.count += 1;
+        self.after_own = self.origin == Origin::Own && !self.content.items().is_empty();
         self.origin = origin;
         self.content = content;
         self.changed_before = std::mem::replace(&mut self.changed_at, self.ms);
         self.count
+    }
+
+    /// PasteGate writes over the copy that it expects.
+    fn write(&mut self, content: Snapshot) -> Result<Written, Error> {
+        if std::mem::take(&mut self.copy_in_the_gap) {
+            self.put(Origin::Local, text("lost"));
+        }
+        if std::mem::take(&mut self.refuses) {
+            self.put(Origin::Own, Snapshot::new(Vec::new()));
+            return Err(Error::WriteRefused);
+        }
+        let count = self.put(Origin::Own, content);
+        Ok(Written { count })
     }
 
     fn current(&self) -> Change {
@@ -171,6 +196,7 @@ impl World {
                 _ => None,
             },
             types: types.map(|(name, _)| name.to_owned()).collect(),
+            after_own: self.after_own,
         }
     }
 
@@ -215,7 +241,7 @@ impl World {
         if let Some((_, over, content)) = self.late_write.take()
             && over == self.count
         {
-            self.put(Origin::Own, content);
+            let _ = self.write(content);
         }
     }
 
@@ -238,7 +264,6 @@ impl World {
                 assert!(self.ms - self.changed_at >= LOOKS_FOR, "started too early");
                 self.gates.outgoing = Gate::Open;
                 let content = self.content.clone();
-                self.shared = Some(content.clone());
                 if self.share_hangs {
                     // The job closes the gate, and then it waits for the lock
                     // that the write still has.
@@ -248,9 +273,13 @@ impl World {
                     self.late_write = Some((self.ms + wait, self.count, content));
                     self.ms + 3_000
                 } else {
-                    self.put(Origin::Own, content);
+                    self.shared = Some(self.write(content));
                     self.ms + 300
                 }
+            }
+            Job::Read(_) => {
+                self.reads += 1;
+                self.ms
             }
             Job::TakeOff { keep: true, .. } => {
                 self.downloads += 1;
@@ -280,8 +309,7 @@ impl World {
             } else if self.count != over {
                 Err(Error::Changed)
             } else {
-                let count = self.put(Origin::Own, item);
-                Ok(Written { count })
+                self.write(item)
             });
         }
     }
@@ -337,12 +365,12 @@ impl World {
                         put_back: Err(Error::WriteNotStarted),
                     };
                 }
-                let count_now = self.put(Origin::Own, earlier);
+                let put_back = self.write(earlier).map(PutBack::Earlier);
                 Outcome::TakenOff {
                     arrival,
                     earlier: given,
                     item,
-                    put_back: Ok(PutBack::Earlier(Written { count: count_now })),
+                    put_back,
                 }
             }
             Job::Share { count, marks } => {
@@ -362,8 +390,10 @@ impl World {
                 }
                 self.gates.outgoing = Gate::Closed;
                 // What a phone sent, or what PasteGate wrote, is not exposed.
-                let waited = self.share_waits.take().is_some();
-                let ours = if waited { count } else { count + 1 };
+                self.share_waits = None;
+                let waited = Err(Error::WriteStillRunning);
+                let written = self.shared.take().unwrap_or(waited);
+                let ours = written.as_ref().map_or(count, |written| written.count);
                 let is_exposed = self.count != ours && self.origin == Origin::Local;
                 let exposed = is_exposed.then(|| {
                     let change = self.current();
@@ -381,17 +411,7 @@ impl World {
                     });
                     Exposed { change, withdrawn }
                 });
-                Outcome::Shared {
-                    content: self.shared.take().expect("begun"),
-                    report: ShareReport {
-                        written: if waited {
-                            Err(Error::WriteStillRunning)
-                        } else {
-                            Ok(Written { count: ours })
-                        },
-                        exposed,
-                    },
-                }
+                Outcome::Shared(ShareReport { written, exposed })
             }
             Job::Deliver { count, .. } => Outcome::Delivered {
                 count,
@@ -548,6 +568,7 @@ impl Test {
         if world.origin == Origin::Own {
             world.origin = Origin::Local;
         }
+        world.after_own = false;
     }
 
     fn send(&mut self, message: Message) {
@@ -2005,40 +2026,457 @@ fn a_newer_copy_after_a_landed_delivery_did_not_overtake_it() {
 }
 
 #[test]
-fn only_the_next_change_is_a_late_write() {
-    // A copy came and was written again between two looks of the watcher. That
-    // write is ours, but it is not the one of the share.
+fn a_copy_that_is_taken_back_is_not_the_late_write_of_the_share() {
+    // The watcher sees only the write that takes it back, before the job ends.
     let mut test = Test::new("ask", "always");
     test.world.borrow_mut().share_waits = Some(9_000);
+    test.world.borrow_mut().done_waits = 600;
     test.copy("mine");
-    test.run(6_000);
-    assert!(test.waits_for_a_write());
+    while test.gates().1 == Gate::Closed {
+        test.run(STEP);
+    }
+    test.run(2_980);
     test.copy("private");
-    test.world.borrow_mut().put(Origin::Own, text("private"));
     test.run(200);
+    assert_eq!(test.world.borrow().origin, Origin::Own);
+    assert!(test.world.borrow().ended.is_some(), "not reported yet");
     test.phone_copies("incoming");
-    test.run(1_000);
+    test.run(3_000);
     assert_eq!(test.on_mac(), "", "never an older copy");
 }
 
+/// A share is over, and the write that takes back `exposed` lands 2 s after its
+/// job gave up. This is before that.
+fn late_withdrawal(outgoing: &str) -> Test {
+    let mut test = Test::with(&format!(
+        "incoming = \"ask\"\noutgoing = \"{outgoing}\"\n[[rules]]\ndirection = \"outgoing\"\napp = \"com.example.mine\"\npolicy = \"always\"\n"
+    ));
+    test.world.borrow_mut().app = Some("com.example.mine");
+    test.copy("mine");
+    while test.gates().1 == Gate::Closed {
+        test.run(STEP);
+    }
+    test.world.borrow_mut().withdrawal_waits = Some(2_000);
+    test.world.borrow_mut().app = Some("com.example.other");
+    test.run(200);
+    test.copy("exposed");
+    test.run(500);
+    assert!(test.world.borrow().late_write.is_some());
+    // What the daemon saw during the share cannot be undone.
+    test.world.borrow_mut().seen.clear();
+    test
+}
+
 #[test]
-fn a_share_makes_its_copy_known_when_nothing_read_it_before() {
-    for waits in [None, Some(5_000)] {
-        let mut test = Test::new("always", "always");
-        test.world.borrow_mut().share_waits = waits;
+fn a_blocked_copy_stays_blocked_when_it_is_taken_back_late() {
+    let mut test = late_withdrawal("ask");
+    test.send(Message::Block(test.last_prompt().id));
+    test.command(Command::Open {
+        direction: Some(Direction::Outgoing),
+        minutes: 10,
+    })
+    .unwrap();
+    test.run(10_000);
+    assert!(test.world.borrow().late_write.is_none());
+    assert_eq!(test.on_mac(), "exposed");
+    assert!(!test.seen("exposed") && !test.on_phone("exposed"));
+    test.phone_copies("incoming");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "exposed", "still known");
+}
+
+#[test]
+fn a_yes_stays_a_yes_when_the_copy_is_taken_back_late() {
+    let mut test = late_withdrawal("ask");
+    let prompts = test.world.borrow().prompts.last().unwrap().id;
+    test.send(Message::Allow(prompts));
+    test.run(10_000);
+    assert_eq!(test.last_prompt().id, prompts, "asked once");
+    assert!(test.seen("exposed"));
+}
+
+#[test]
+fn a_copy_that_is_taken_back_during_a_pause_is_still_known() {
+    // The pause comes after the end of the share, and before it.
+    for after in [true, false] {
+        let mut test = Test::new("ask", "manual");
+        test.copy("mine");
+        test.run(1_000);
+        test.command(Command::Share { copy: None }).unwrap();
+        while test.gates().1 == Gate::Closed {
+            test.run(STEP);
+        }
+        test.world.borrow_mut().withdrawal_waits = Some(1_000);
+        test.copy("private");
+        test.run(if after { 400 } else { 100 });
+        test.command(Command::Pause).unwrap();
+        let reads = test.world.borrow().reads;
+        test.run(6_000);
+        assert_eq!(test.world.borrow().origin, Origin::Own, "it landed");
+        assert_eq!(test.world.borrow().reads, reads, "a pause reads nothing");
+        test.command(Command::Resume).unwrap();
+        test.run(1_000);
+        test.phone_copies("incoming");
+        test.run(1_000);
+        assert_eq!(test.on_mac(), "private", "after the share: {after}");
+    }
+}
+
+#[test]
+fn a_copy_made_in_a_pause_is_not_the_one_that_is_taken_back() {
+    for origin in [Origin::Local, Origin::Remote] {
+        let mut test = Test::with(
+            "incoming = \"always\"\noutgoing = \"ask\"\n[[rules]]\ndirection = \"outgoing\"\napp = \"com.example.mine\"\npolicy = \"always\"\n",
+        );
+        test.world.borrow_mut().app = Some("com.example.mine");
         test.copy("mine");
         while test.gates().1 == Gate::Closed {
             test.run(STEP);
         }
+        test.world.borrow_mut().withdrawal_waits = Some(5_000);
+        test.world.borrow_mut().done_waits = 1_500;
+        test.run(200);
+        test.copy("exposed");
+        test.run(200);
+        test.command(Command::Pause).unwrap();
+        test.world.borrow_mut().app = Some("com.example.other");
+        test.world.borrow_mut().put(
+            origin,
+            match origin {
+                Origin::Remote => marked("secret", REMOTE),
+                _ => text("secret"),
+            },
+        );
+        test.run(300);
+        test.command(Command::Resume).unwrap();
+        test.run(200);
+        assert!(test.world.borrow().ended.is_some(), "not reported yet");
+        test.run(10_000);
+        assert_eq!(test.on_mac(), "secret");
+        assert!(!test.seen("secret") && !test.on_phone("secret"));
+        let asks = (origin == Origin::Local).then_some(Wait::Answer);
+        assert_eq!(test.wait_of(Direction::Outgoing), asks);
+    }
+}
+
+/// Runs until the next write. Whether the watcher has not seen it yet.
+fn run_to_an_unseen_write(test: &mut Test) -> bool {
+    let before = test.world.borrow().count;
+    while test.world.borrow().count == before {
+        test.run(STEP);
+    }
+    let world = test.world.borrow();
+    assert_eq!(world.origin, Origin::Own);
+    world.reported == before
+}
+
+#[test]
+fn a_write_that_the_watcher_misses_still_counts() {
+    // At any distance from its next look, and with the job over or not.
+    let mut missed = [0; 3];
+    for lands in (2_400..2_500).step_by(20).chain((4_000..4_100).step_by(20)) {
+        let mut test = late_delivery(lands);
+        if run_to_an_unseen_write(&mut test) {
+            missed[0] += 1;
+            test.phone_copies("incoming");
+            test.run(4_000);
+            assert_eq!(test.on_mac(), "allowed", "delivery at {lands} ms");
+            assert_eq!(test.wait_of(Direction::Outgoing), None);
+        }
+
+        let mut test = Test::new("ask", "always");
+        test.world.borrow_mut().share_waits = Some(lands);
+        test.copy("mine");
+        if run_to_an_unseen_write(&mut test) {
+            missed[1] += 1;
+            test.phone_copies("incoming");
+            test.run(4_000);
+            assert_eq!(test.on_mac(), "mine", "share at {lands} ms");
+        }
+
+        let mut test = Test::new("ask", "manual");
+        test.copy("mine");
+        test.run(1_000);
+        test.world.borrow_mut().put_back_waits = Some(lands - 2_000);
+        test.phone_copies("incoming");
+        if run_to_an_unseen_write(&mut test) {
+            missed[2] += 1;
+            test.phone_copies("another");
+            test.run(4_000);
+            assert_eq!(test.on_mac(), "mine", "put-back at {lands} ms");
+            assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Command));
+        }
+    }
+    assert!(missed.iter().all(|times| *times >= 6), "{missed:?}");
+}
+
+#[test]
+fn a_copy_that_nobody_saw_does_not_bring_an_older_one_back() {
+    let mut test = Test::new("ask", "manual");
+    test.copy("mine");
+    test.run(1_000);
+    test.copy("unseen");
+    test.phone_copies("incoming");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "");
+}
+
+#[test]
+fn a_write_after_a_copy_in_the_last_moment_landed() {
+    for done_waits in [0, 600] {
+        let mut test = Test::new("ask", "manual");
+        test.copy("before");
+        test.run(1_000);
+        test.phone_copies("allowed");
+        test.run(1_000);
+        test.world.borrow_mut().copy_in_the_gap = true;
+        test.world.borrow_mut().done_waits = done_waits;
+        test.send(Message::Allow(test.last_prompt().id));
+        test.run(2_000);
+        assert_eq!(test.on_mac(), "allowed");
+        assert_eq!(test.wait_of(Direction::Outgoing), None, "{done_waits}");
+        test.phone_copies("incoming");
+        test.run(2_000);
+        assert_eq!(test.on_mac(), "allowed", "delivery, {done_waits}");
+
+        let mut test = Test::new("ask", "manual");
+        test.copy("mine");
+        test.run(1_000);
+        test.world.borrow_mut().copy_in_the_gap = true;
+        test.world.borrow_mut().done_waits = done_waits;
+        for name in ["incoming", "another"] {
+            test.phone_copies(name);
+            test.run(2_000);
+            assert_eq!(test.on_mac(), "mine", "put-back, {done_waits}");
+            assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Command));
+        }
+
+        // In time, and after the job gave up.
+        for share_waits in [None, Some(2_500), Some(5_000)] {
+            let mut test = Test::new("ask", "always");
+            test.world.borrow_mut().copy_in_the_gap = true;
+            test.world.borrow_mut().done_waits = done_waits;
+            test.world.borrow_mut().share_waits = share_waits;
+            test.copy("mine");
+            test.run(9_000);
+            test.phone_copies("incoming");
+            test.run(2_000);
+            assert_eq!(test.on_mac(), "mine", "share {share_waits:?}, {done_waits}");
+        }
+    }
+}
+
+#[test]
+fn a_write_that_macos_refused_did_not_land() {
+    for done_waits in [0, 600] {
+        let mut test = Test::new("ask", "manual");
+        test.copy("before");
+        test.run(1_000);
+        test.phone_copies("allowed");
+        test.run(1_000);
+        test.world.borrow_mut().refuses = true;
+        test.world.borrow_mut().done_waits = done_waits;
+        test.send(Message::Allow(test.last_prompt().id));
+        test.run(2_000);
+        assert_eq!(test.on_mac(), "");
+        assert!(test.status().notice.unwrap().contains("not delivered"));
+        test.phone_copies("incoming");
+        test.run(2_000);
+        assert_eq!(test.on_mac(), "", "it never came, {done_waits}");
+
+        let mut test = Test::new("ask", "manual");
+        test.copy("mine");
+        test.run(1_000);
+        test.world.borrow_mut().refuses = true;
+        test.world.borrow_mut().done_waits = done_waits;
+        test.phone_copies("incoming");
+        test.run(4_000);
+        assert_eq!(test.on_mac(), "");
+        let shared = test.command(Command::Share { copy: None });
+        assert!(shared.is_err(), "it is not there, {done_waits}");
+    }
+}
+
+#[test]
+fn a_put_back_of_nothing_ends_the_wait_of_the_copy_before() {
+    for (put_back_waits, done_waits) in [(None, 0), (None, 600), (Some(500), 0)] {
+        let mut test = Test::new("ask", "manual");
+        // So nothing is known to put back.
+        test.world.borrow_mut().access = Access::Denied;
+        test.copy("mine");
+        test.run(1_000);
+        assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Command));
+        test.world.borrow_mut().put_back_waits = put_back_waits;
+        test.world.borrow_mut().done_waits = done_waits;
+        test.phone_copies("incoming");
+        test.run(2_000);
+        assert_eq!(test.on_mac(), "");
+        assert_eq!(test.wait_of(Direction::Outgoing), None);
+    }
+}
+
+#[test]
+fn a_blocked_copy_that_cannot_be_removed_is_never_read_or_put_back() {
+    // It comes while the app runs, or in a pause that counts it before the
+    // watcher reports it.
+    for in_a_pause in [false, true] {
+        let mut test = Test::with(
+            "incoming = \"always\"\noutgoing = \"never\"\n[[rules]]\ndirection = \"incoming\"\nkind = \"text\"\npolicy = \"never\"\n",
+        );
+        test.copy("mine");
+        test.run(1_010);
+        test.world.borrow_mut().writes_full = true;
+        if in_a_pause {
+            test.command(Command::Pause).unwrap();
+            test.phone_copies("blocked");
+            test.command(Command::Status).unwrap();
+            let count = test.world.borrow().count;
+            assert_eq!(test.controller.as_ref().unwrap().last.count, count);
+            test.run(5_000);
+            test.command(Command::Resume).unwrap();
+        } else {
+            test.phone_copies("blocked");
+        }
+        test.run(500);
+        assert_eq!(test.on_mac(), "blocked");
+        let reads = test.world.borrow().reads;
         test.command(Command::Set {
-            direction: Direction::Incoming,
+            direction: Direction::Outgoing,
             policy: Policy::Ask,
         })
         .unwrap();
-        test.run(6_000);
+        test.run(500);
+        assert_eq!(test.world.borrow().reads, reads);
+        test.world.borrow_mut().writes_full = false;
+        test.run(20_000);
+        assert_ne!(test.on_mac(), "blocked");
+        test.phone_copies("another");
+        test.run(1_000);
+        assert_ne!(test.on_mac(), "blocked");
+    }
+}
+
+#[test]
+fn a_copy_is_read_when_a_window_can_need_it() {
+    let mut test = Test::new("never", "never");
+    test.copy("mine");
+    test.run(1_000);
+    test.command(Command::Open {
+        direction: Some(Direction::Incoming),
+        minutes: 10,
+    })
+    .unwrap();
+    test.run(1_000);
+    // A window lets no secret in, so this one goes off the clipboard.
+    let secret = Content::new().with(TEXT, "secret");
+    test.phone_sends(Snapshot::new(vec![
+        secret.with(REMOTE, "").with(CONCEALED, ""),
+    ]));
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "mine");
+}
+
+#[test]
+fn a_prompt_shows_the_size_of_a_copy_that_was_taken_back_late() {
+    // The write lands around the end of the job.
+    for waits in (400..700).step_by(10) {
+        let mut test = Test::new("never", "ask");
+        test.copy("mine");
+        test.run(1_000);
+        test.send(Message::Allow(test.last_prompt().id));
+        while test.gates().1 == Gate::Closed {
+            test.run(STEP);
+        }
+        test.world.borrow_mut().withdrawal_waits = Some(waits);
+        test.world.borrow_mut().done_waits = 600;
+        test.copy("exposed");
+        test.run(4_000);
+        assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Answer));
+        assert!(test.last_prompt().size.is_some(), "{waits}");
+    }
+}
+
+#[test]
+fn a_copy_that_was_exposed_is_not_taken_for_the_shared_one() {
+    let mut taken_back = 0;
+    for left in (STEP..=200).step_by(STEP as usize) {
+        let mut test = Test::new("ask", "always");
+        test.world.borrow_mut().share_waits = Some(9_000);
+        test.copy("mine");
+        while test.gates().1 == Gate::Closed {
+            test.run(STEP);
+        }
+        test.run(3_000 - left);
+        test.copy("private");
+        let count = test.world.borrow().count + 1;
+        while test.world.borrow().reported != count {
+            test.run(STEP);
+        }
+        // The next arrival comes before anything can read that copy.
         test.phone_copies("incoming");
         test.run(1_000);
-        assert_eq!(test.on_mac(), "mine", "{waits:?}");
+        assert_ne!(test.on_mac(), "mine", "{left}");
+        taken_back += usize::from(test.on_mac().is_empty());
+    }
+    assert!(taken_back > 0, "no arrival was that early");
+}
+
+#[test]
+fn a_late_share_lands_also_when_its_gate_did_not_close() {
+    let mut test = Test::new("ask", "always");
+    test.world.borrow_mut().overridden = true;
+    test.world.borrow_mut().share_waits = Some(5_000);
+    test.copy("mine");
+    test.run(10_000);
+    assert_eq!(test.world.borrow().origin, Origin::Own, "it landed");
+    test.phone_copies("incoming");
+    test.run(1_000);
+    assert_eq!(test.on_mac(), "mine");
+}
+
+#[test]
+fn a_job_that_wrote_nothing_leaves_no_write_to_wait_for() {
+    let mut test = Test::new("ask", "manual");
+    test.copy("before");
+    test.run(1_000);
+    test.phone_copies("allowed");
+    test.run(1_000);
+    test.world.borrow_mut().writes_full = true;
+    test.send(Message::Allow(test.last_prompt().id));
+    test.run(500);
+    assert!(test.status().notice.unwrap().contains("not delivered"));
+    assert!(!test.waits_for_a_write());
+}
+
+#[test]
+fn a_copy_is_read_when_new_settings_can_need_it() {
+    // During a share that writes in time, before its job gives up, or after it.
+    // And without any share.
+    for (outgoing, waits) in [
+        ("always", None),
+        ("always", Some(2_500)),
+        ("always", Some(5_000)),
+        ("never", None),
+    ] {
+        for at in [20, 250, 600] {
+            let mut test = Test::new("always", outgoing);
+            test.world.borrow_mut().share_waits = waits;
+            test.copy("mine");
+            test.run(1_500);
+            while outgoing == "always" && test.gates().1 == Gate::Closed {
+                test.run(STEP);
+            }
+            test.run(at);
+            test.command(Command::Set {
+                direction: Direction::Incoming,
+                policy: Policy::Ask,
+            })
+            .unwrap();
+            test.run(6_000);
+            test.phone_copies("incoming");
+            test.run(1_000);
+            assert_eq!(test.on_mac(), "mine", "{outgoing} {waits:?} at {at} ms");
+        }
     }
 }
 

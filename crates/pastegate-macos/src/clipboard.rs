@@ -89,6 +89,8 @@ pub struct Clipboard {
     #[cfg(test)]
     pub(crate) write_gap_for_test: Duration,
     #[cfg(test)]
+    pub(crate) refuse_writes_for_test: bool,
+    #[cfg(test)]
     pub(crate) quiet_for_test: Duration,
 }
 
@@ -123,6 +125,8 @@ impl Clipboard {
             write_delay_for_test: Duration::ZERO,
             #[cfg(test)]
             write_gap_for_test: Duration::ZERO,
+            #[cfg(test)]
+            refuse_writes_for_test: false,
             #[cfg(test)]
             quiet_for_test: Duration::ZERO,
         }
@@ -220,7 +224,7 @@ impl Clipboard {
                     .map(|types| types.iter().map(|t| t.to_string()).collect())
                     .unwrap_or_default()
             };
-            let (count, types, own_write) = loop {
+            let (count, types, own_write, after_own) = loop {
                 let count = pasteboard.changeCount();
                 let mut types = read_types();
                 // Asked after the types, because reading them can be slow and a
@@ -231,7 +235,9 @@ impl Clipboard {
                     types = read_types();
                 }
                 if pasteboard.changeCount() == count {
-                    break (count, types, own_write);
+                    let before = |(have, size): &(isize, u64)| *have == count - 1 && *size > 0;
+                    let after_own = self.own().iter().any(before);
+                    break (count, types, own_write, after_own);
                 }
             };
             drop(turn);
@@ -248,6 +254,7 @@ impl Clipboard {
                 size: own_write.map(|(_, size)| size),
                 source_app: (origin == Origin::Local).then(app_in_front).flatten(),
                 types,
+                after_own,
             }
         })
     }
@@ -331,11 +338,17 @@ impl Clipboard {
         own.push_back((count, snapshot.size()));
         #[cfg(test)]
         thread::sleep(self.write_gap_for_test);
-        if objects.is_empty() || pasteboard.writeObjects(&NSArray::from_retained_slice(&objects)) {
+        let write = || pasteboard.writeObjects(&NSArray::from_retained_slice(&objects));
+        #[cfg(test)]
+        let write = || !self.refuse_writes_for_test && write();
+        if objects.is_empty() || write() {
             Ok(Written { count })
         } else if pasteboard.changeCount() != count {
             Err(Error::Changed)
         } else {
+            // It is ours, but it has no content.
+            own.pop_back();
+            own.push_back((count, 0));
             Err(Error::WriteRefused)
         }
     }
@@ -589,6 +602,24 @@ mod tests {
         clipboard.write(&text("next")).unwrap();
         assert!(start.elapsed() >= Duration::from_millis(1900));
         assert_eq!(clipboard.current().origin, Origin::Own);
+    }
+
+    #[test]
+    fn a_change_says_whether_it_came_right_after_our_write() {
+        let mut clipboard = TestClipboard::new();
+        let app = clipboard.other_app();
+        clipboard.write(&text("own")).unwrap();
+        app.write(&text("one")).unwrap();
+        assert!(clipboard.current().after_own);
+        app.write(&text("two")).unwrap();
+        assert!(!clipboard.current().after_own);
+
+        clipboard.refuse_writes(true);
+        assert_eq!(clipboard.write(&text("own")), Err(Error::WriteRefused));
+        let refused = clipboard.current();
+        assert_eq!((refused.origin, refused.types), (Origin::Own, vec![]));
+        app.write(&text("three")).unwrap();
+        assert!(!clipboard.current().after_own, "nothing of ours was there");
     }
 
     #[test]
