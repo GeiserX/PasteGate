@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -69,11 +69,24 @@ pub struct Written {
     pub count: isize,
 }
 
+/// A write of this process.
+#[derive(Clone, Copy)]
+struct OwnWrite {
+    count: isize,
+    size: u64,
+    /// The content got there. Otherwise the write only cleared the clipboard.
+    landed: bool,
+}
+
 /// A clipboard. Clones share the memory of which changes are their own.
 #[derive(Clone)]
 pub struct Clipboard {
     name: String,
-    own: Arc<Mutex<VecDeque<(isize, u64)>>>,
+    /// Taken for every use of the AppKit object except the change count. A read
+    /// keeps it for as long as a download takes.
+    turn: Arc<Mutex<()>>,
+    own: Arc<Mutex<VecDeque<OwnWrite>>>,
+    last_access: Arc<Mutex<Access>>,
     /// The last change count and when it was first seen.
     seen: Arc<Mutex<Option<(isize, Instant)>>>,
     waiting_reads: Arc<AtomicUsize>,
@@ -84,6 +97,8 @@ pub struct Clipboard {
     pub(crate) write_delay_for_test: Duration,
     #[cfg(test)]
     pub(crate) write_gap_for_test: Duration,
+    #[cfg(test)]
+    pub(crate) refuse_writes_for_test: bool,
     #[cfg(test)]
     pub(crate) quiet_for_test: Duration,
 }
@@ -107,7 +122,9 @@ impl Clipboard {
     pub fn named(name: &str) -> Self {
         Self {
             name: name.to_owned(),
+            turn: turn_of(name),
             own: Arc::default(),
+            last_access: Arc::new(Mutex::new(Access::Undecided)),
             seen: Arc::default(),
             waiting_reads: Arc::default(),
             waiting_writes: Arc::default(),
@@ -118,11 +135,13 @@ impl Clipboard {
             #[cfg(test)]
             write_gap_for_test: Duration::ZERO,
             #[cfg(test)]
+            refuse_writes_for_test: false,
+            #[cfg(test)]
             quiet_for_test: Duration::ZERO,
         }
     }
 
-    /// The change count. Every new copy raises it.
+    /// The change count. Every new copy raises it. This never waits.
     pub fn count(&self) -> isize {
         let count = autoreleasepool(|_| self.pasteboard().changeCount());
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -158,8 +177,22 @@ impl Clipboard {
         }
     }
 
-    /// What macOS lets this app read.
+    /// What macOS lets this app read. This never waits: while another thread
+    /// reads, it is the answer from before, and before the first answer it is
+    /// [`Access::Undecided`]. So it is for showing only. A read asks again itself.
     pub fn access(&self) -> Access {
+        let mut last = lock(&self.last_access);
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(TryLockError::Poisoned(turn)) => turn.into_inner(),
+            Err(TryLockError::WouldBlock) => return *last,
+        };
+        *last = self.ask_access();
+        *last
+    }
+
+    /// Asks macOS. The caller has the turn.
+    fn ask_access(&self) -> Access {
         #[cfg(test)]
         if let Some(access) = self.access_for_test {
             return access;
@@ -179,11 +212,20 @@ impl Clipboard {
         })
     }
 
+    /// Whether a write still runs, also one that ended with
+    /// [`Error::WriteStillRunning`]. When this is false, no write of this
+    /// clipboard or its clones comes later, and [`Clipboard::count`] knows them
+    /// all.
+    pub fn is_writing(&self) -> bool {
+        self.waiting_writes.load(Ordering::Acquire) > 0
+    }
+
     /// Reads the types of what is on the clipboard now and classifies it. This
     /// reads no content. Each remote arrival needs this once, or macOS ignores
-    /// the next ones.
+    /// the next ones. It waits while another thread reads or writes.
     pub fn current(&self) -> Change {
         autoreleasepool(|_| {
+            let turn = lock(&self.turn);
             let pasteboard = self.pasteboard();
             let read_types = || -> Vec<String> {
                 pasteboard
@@ -191,20 +233,26 @@ impl Clipboard {
                     .map(|types| types.iter().map(|t| t.to_string()).collect())
                     .unwrap_or_default()
             };
-            let (count, types, own_write) = loop {
+            let (count, types, own_write, before) = loop {
                 let count = pasteboard.changeCount();
                 let mut types = read_types();
                 // Asked after the types, because reading them can be slow and a
                 // write of ours holds this lock. So the types can come from the
                 // middle of that write. It is complete now, so read them again.
-                let own_write = self.own().iter().copied().find(|(have, _)| *have == count);
+                let own_write = self.own().iter().copied().find(|own| own.count == count);
                 if own_write.is_some() {
                     types = read_types();
                 }
                 if pasteboard.changeCount() == count {
-                    break (count, types, own_write);
+                    let before = self
+                        .own()
+                        .iter()
+                        .copied()
+                        .find(|own| own.count == count - 1);
+                    break (count, types, own_write, before);
                 }
             };
+            drop(turn);
             let origin = match own_write {
                 Some(_) => Origin::Own,
                 None if is_remote(&types) => Origin::Remote,
@@ -215,9 +263,11 @@ impl Clipboard {
                 origin,
                 kind: kind_of(&types),
                 marks: marks_of(&types),
-                size: own_write.map(|(_, size)| size),
+                size: own_write.map(|own| own.size),
                 source_app: (origin == Origin::Local).then(app_in_front).flatten(),
                 types,
+                after_own: before.is_some_and(|own| own.landed),
+                after_clear: before.is_some_and(|own| !own.landed),
             }
         })
     }
@@ -225,13 +275,16 @@ impl Clipboard {
     /// Reads all items with all their types. `count` says which copy to read,
     /// and any other one gives [`Error::Changed`].
     pub fn snapshot(&self, count: isize, options: ReadOptions) -> Result<Snapshot> {
-        match self.access() {
-            Access::Denied => return Err(Error::AccessDenied),
-            Access::Prompts if !options.allow_prompt => return Err(Error::WouldPrompt),
-            _ => {}
-        }
         let clipboard = self.clone();
         with_timeout(&self.waiting_reads, options.timeout, move || {
+            let _turn = lock(&clipboard.turn);
+            // Asked with the turn, because an older answer could be wrong, and
+            // then the read shows a prompt that the caller did not allow.
+            match clipboard.ask_access() {
+                Access::Denied => return Err(Error::AccessDenied),
+                Access::Prompts if !options.allow_prompt => return Err(Error::WouldPrompt),
+                _ => {}
+            }
             let pasteboard = clipboard.pasteboard();
             if pasteboard.changeCount() != count {
                 return Err(Error::Changed);
@@ -255,8 +308,17 @@ impl Clipboard {
     }
 
     /// Like [`Clipboard::write`], but only over the copy `expected`. macOS
-    /// cannot check and write in one step, so a copy made between the two is
-    /// lost. That is a few microseconds, unless macOS makes the write wait.
+    /// cannot check and write in one step, and no app can lock the clipboard. So
+    /// every write has a gap. That is a few microseconds, unless macOS makes the
+    /// write wait:
+    ///
+    /// - A copy made between the check and the clearing is lost, and our content
+    ///   is there.
+    /// - A copy made between the clearing and the content stays, because macOS
+    ///   refuses the content of a write that is no longer the last one. The
+    ///   answer is [`Error::Changed`], and what was there before is gone, which
+    ///   [`Change::after_clear`] tells. One more check before the content would
+    ///   only repeat what macOS does.
     pub(crate) fn write_over(
         &self,
         expected: Option<isize>,
@@ -275,10 +337,13 @@ impl Clipboard {
     }
 
     fn write_now(&self, expected: Option<isize>, snapshot: &Snapshot) -> Result<Written> {
-        // A watcher waits here, so it cannot see the write before it is ours.
-        let mut own = self.own();
+        // Before the lock, because in the tests the other app is in this process.
+        // A real one never waits for our lock.
         #[cfg(test)]
         thread::sleep(self.write_delay_for_test);
+        // A watcher waits here, so it cannot see the write before it is ours.
+        let _turn = lock(&self.turn);
+        let mut own = self.own();
         let objects: Vec<_> = snapshot
             .to_pasteboard_items()?
             .into_iter()
@@ -289,23 +354,32 @@ impl Clipboard {
             return Err(Error::Changed);
         }
         let count = pasteboard.clearContents();
-        if own.len() == REMEMBERED_WRITES {
-            own.pop_front();
-        }
-        own.push_back((count, snapshot.size()));
         #[cfg(test)]
         thread::sleep(self.write_gap_for_test);
-        if objects.is_empty() || pasteboard.writeObjects(&NSArray::from_retained_slice(&objects)) {
+        let write = || pasteboard.writeObjects(&NSArray::from_retained_slice(&objects));
+        #[cfg(test)]
+        let write = || !self.refuse_writes_for_test && write();
+        let written = if objects.is_empty() || write() {
             Ok(Written { count })
         } else if pasteboard.changeCount() != count {
             Err(Error::Changed)
         } else {
             Err(Error::WriteRefused)
+        };
+        let landed = written.is_ok();
+        if own.len() == REMEMBERED_WRITES {
+            own.pop_front();
         }
+        own.push_back(OwnWrite {
+            count,
+            size: if landed { snapshot.size() } else { 0 },
+            landed,
+        });
+        written
     }
 
-    fn own(&self) -> MutexGuard<'_, VecDeque<(isize, u64)>> {
-        self.own.lock().unwrap_or_else(PoisonError::into_inner)
+    fn own(&self) -> MutexGuard<'_, VecDeque<OwnWrite>> {
+        lock(&self.own)
     }
 
     /// AppKit keeps one object per name. It is looked up in every thread, and
@@ -313,6 +387,18 @@ impl Clipboard {
     pub(crate) fn pasteboard(&self) -> Retained<NSPasteboard> {
         NSPasteboard::pasteboardWithName(&NSString::from_str(&self.name))
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// AppKit has one object per clipboard in the whole process, and two threads in
+/// it at once end the process. So every [`Clipboard`] with this name shares one
+/// lock.
+fn turn_of(name: &str) -> Arc<Mutex<()>> {
+    static TURNS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    Arc::clone(lock(&TURNS).entry(name.to_owned()).or_default())
 }
 
 /// Runs `work` on a thread of its own. After the timeout the thread stays
@@ -371,6 +457,36 @@ mod tests {
     use super::*;
     use crate::testing::{TestClipboard, text};
     use crate::{Item, Kind, Loss};
+
+    /// AppKit has one object per clipboard and process, and it is not made for
+    /// several threads. Without a lock this test ends with a crash.
+    #[test]
+    fn many_threads_can_use_one_clipboard() {
+        let clipboard = TestClipboard::new();
+        let writer = clipboard.other_app();
+        let end = Instant::now() + Duration::from_secs(2);
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while Instant::now() < end {
+                        clipboard.count();
+                    }
+                });
+            }
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while Instant::now() < end {
+                        let change = clipboard.current();
+                        clipboard.access();
+                        let _ = clipboard.snapshot(change.count, ReadOptions::default());
+                    }
+                });
+            }
+            while Instant::now() < end {
+                writer.write(&text("one")).unwrap();
+            }
+        });
+    }
 
     #[test]
     fn origin_kind_size_and_marks() {
@@ -473,7 +589,23 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_read_times_out_and_blocks_nothing_else() {
+    fn a_read_that_had_to_wait_still_asks_for_access_first() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.offer_slowly(&[], Duration::from_secs(1));
+        let count = clipboard.count();
+        let reader = clipboard.other_app();
+        clipboard.set_access(Access::Prompts);
+        thread::scope(|scope| {
+            scope.spawn(|| reader.snapshot(count, ReadOptions::default()).unwrap());
+            thread::sleep(Duration::from_millis(200));
+            assert_eq!(clipboard.access(), Access::Undecided, "it never waits");
+            let read = clipboard.snapshot(count, ReadOptions::default());
+            assert_eq!(read, Err(Error::WouldPrompt));
+        });
+    }
+
+    #[test]
+    fn a_slow_read_times_out_and_holds_up_only_the_clipboard() {
         let clipboard = TestClipboard::new();
         clipboard.offer_slowly(&[], Duration::from_secs(2));
         let timeout = Duration::from_millis(50);
@@ -488,26 +620,110 @@ mod tests {
         }
         let one_more = clipboard.snapshot(clipboard.count(), options);
         assert_eq!(one_more, Err(Error::TooManyReads));
-        clipboard.write(&text("next")).unwrap();
-        assert_eq!(clipboard.current().origin, Origin::Own);
+        clipboard.access();
+        // Neither the count nor the question about access waits for the read.
         assert!(start.elapsed() < Duration::from_secs(1));
+        // A write does, as it does for a download.
+        clipboard.write(&text("next")).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(1900));
+        assert_eq!(clipboard.current().origin, Origin::Own);
+    }
+
+    #[test]
+    fn a_change_says_whether_it_came_right_after_our_write() {
+        let mut clipboard = TestClipboard::new();
+        let app = clipboard.other_app();
+        clipboard.write(&text("own")).unwrap();
+        app.write(&text("one")).unwrap();
+        assert!(clipboard.current().after_own);
+        app.write(&text("two")).unwrap();
+        assert!(!clipboard.current().after_own);
+
+        clipboard.refuse_writes(true);
+        assert_eq!(clipboard.write(&text("own")), Err(Error::WriteRefused));
+        let refused = clipboard.current();
+        assert_eq!((refused.origin, refused.types), (Origin::Own, vec![]));
+        app.write(&text("three")).unwrap();
+        let change = clipboard.current();
+        assert!(!change.after_own, "nothing of ours was there");
+        assert!(change.after_clear);
+        clipboard.other_app().write(&text("later")).unwrap();
+        assert!(!clipboard.current().after_clear);
+    }
+
+    #[test]
+    fn a_write_without_bytes_is_still_our_write() {
+        let clipboard = TestClipboard::new();
+        for content in [text(""), Snapshot::new(Vec::new())] {
+            clipboard.write(&content).unwrap();
+            clipboard.other_app().write(&text("next")).unwrap();
+            let change = clipboard.current();
+            assert!(change.after_own && !change.after_clear);
+        }
+    }
+
+    #[test]
+    fn a_write_that_another_app_ends_halfway_is_not_our_write() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.pause_inside_writes(Duration::from_millis(300));
+        // macOS refuses the content of a write that is no longer the last one.
+        clipboard.refuse_writes(true);
+        let before = clipboard.count();
+        let written = thread::scope(|scope| {
+            scope.spawn(|| {
+                while clipboard.count() == before {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // Another app does not wait for our lock.
+                clipboard.offer_slowly(&[], Duration::ZERO);
+            });
+            clipboard.write(&text("own"))
+        });
+        assert_eq!(written, Err(Error::Changed));
+        let change = clipboard.current();
+        assert_eq!((change.count, change.origin), (before + 2, Origin::Local));
+        assert!(!change.after_own, "our content was never there");
+        assert!(change.after_clear);
     }
 
     #[test]
     fn a_write_that_macos_delays_gives_up_and_still_ends() {
         let mut clipboard = TestClipboard::new();
         let app = clipboard.other_app();
+        let before = app.count();
         clipboard.delay_writes(WRITE_TIME + Duration::from_millis(500));
         let start = Instant::now();
         let result = clipboard.write(&text("late"));
         assert_eq!(result, Err(Error::WriteStillRunning));
         assert!(start.elapsed() < WRITE_TIME + Duration::from_millis(400));
-        assert!(app.current().types.is_empty(), "not written yet");
-        while app.current().types.is_empty() {
+        assert_eq!(app.count(), before, "not written yet");
+        assert!(clipboard.is_writing());
+        while app.count() == before {
             assert!(start.elapsed() < WRITE_TIME * 3, "never written");
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(clipboard.current().origin, Origin::Own);
+        while clipboard.is_writing() {
+            assert!(start.elapsed() < WRITE_TIME * 3, "never ended");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_count_never_waits_for_a_write_that_hangs() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.pause_inside_writes(Duration::from_secs(1));
+        let before = clipboard.count();
+        thread::scope(|scope| {
+            scope.spawn(|| clipboard.write(&text("slow")).unwrap());
+            while clipboard.count() == before {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let start = Instant::now();
+            clipboard.count();
+            assert!(start.elapsed() < Duration::from_millis(500));
+            assert!(clipboard.is_writing(), "it still has the lock");
+        });
     }
 
     #[test]

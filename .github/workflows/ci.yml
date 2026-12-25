@@ -53,13 +53,33 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked -p pastegate-macos --all-targets -- -D warnings
-      - run: cargo test --locked -p pastegate-macos
+      - run: cargo clippy --locked -p pastegate-macos -p pastegate --all-targets -- -D warnings
+      - run: cargo test --locked -p pastegate-macos -p pastegate
+      - name: Build with the oldest Rust that Cargo.toml promises
+        run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$oldest" --profile minimal
+          cargo "+$oldest" check --locked -p pastegate-macos -p pastegate --all-targets
+
+  # The app for both kinds of Mac, signed ad hoc.
+  app:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+      - run: scripts/build-app.sh
+      - name: Start the command from the app
+        run: |
+          target/app/PasteGate.app/Contents/MacOS/pastegate --help
+          target/app/PasteGate.app/Contents/MacOS/pastegate check
 
   # The one check to require. It always reports, and passes only when every job passed.
   ci-ok:
     if: always()
-    needs: [lint, test, macos]
+    needs: [lint, test, macos, app]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -67,4 +87,4 @@ jobs:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "results: $RESULTS"
-          [ "$RESULTS" = "success success success" ]
+          [ "$RESULTS" = "success success success success" ]

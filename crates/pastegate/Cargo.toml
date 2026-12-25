@@ -1,0 +1,97 @@
+[package]
+name = "pastegate"
+description = "The menu bar app and the pastegate command"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# The app exists on macOS only. On other systems the crate is empty, and the
+# workspace still builds there.
+[target.'cfg(target_os = "macos")'.dependencies]
+# Runs a closure on the main thread, also while a menu is open.
+dispatch2 = "0.3.1"
+# The steady clock, signals and the user on the other end of the socket.
+libc = "0.2"
+# Apple's frameworks, through typed bindings. Only the classes in use.
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSAlert",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPanel",
+    "NSPopUpButton",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSScrollView",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSTableColumn",
+    "NSTableView",
+    "NSText",
+    "NSTextField",
+    "NSUserInterfaceItemIdentification",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSError",
+    "NSGeometry",
+    "NSIndexSet",
+    "NSNotification",
+    "NSObject",
+    "NSRunLoop",
+    "NSString",
+    "NSTimer",
+    "NSURL",
+] }
+# Launch at login.
+objc2-service-management = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2",
+    "objc2-foundation",
+    "SMAppService",
+] }
+pastegate-core = { path = "../pastegate-core" }
+pastegate-macos = { path = "../pastegate-macos" }
+# The messages between the command and the app, and `status --json`.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Edits the rules in the document that pastegate-core hands out.
+toml_edit = { version = "0.25", features = ["serde"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Private configuration folders.
+tempfile = "3.27"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

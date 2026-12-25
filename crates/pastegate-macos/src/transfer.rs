@@ -102,8 +102,10 @@ impl Clipboard {
         snapshot: &Snapshot,
         options: ReadOptions,
     ) -> Result<ShareReport> {
-        self.share_while(gates, expected, snapshot, options, || {
-            thread::sleep(SHARE_TIME);
+        self.share_while(gates, expected, snapshot, options, |written| {
+            if written.is_ok() {
+                thread::sleep(SHARE_TIME);
+            }
         })
     }
 
@@ -113,7 +115,7 @@ impl Clipboard {
         start: isize,
         snapshot: &Snapshot,
         options: ReadOptions,
-        wait: impl FnOnce(),
+        wait: impl FnOnce(&Result<Written>),
     ) -> Result<ShareReport> {
         if gates.sharing() == Sharing::Disabled {
             return Err(Error::SharingDisabled);
@@ -128,9 +130,7 @@ impl Clipboard {
         // Only over the clipboard from before the gate opened. A newer copy is
         // the user's, and it is exposed.
         let written = self.write_over(Some(start), snapshot);
-        if written.is_ok() {
-            wait();
-        }
+        wait(&written);
         let ours = written.as_ref().map_or(start, |written| written.count);
         // Looked at before the gate closes, and again after it, because a copy
         // made between the two was exposed as well.
@@ -141,8 +141,11 @@ impl Clipboard {
         // After a refused write the clipboard can be ours and empty.
         let change = replaced.then(|| self.current());
         let exposed = change
-            // What arrived from another device is not ours to take back.
-            .filter(|change| change.origin != Origin::Remote && !change.types.is_empty())
+            // What arrived from another device is not ours to take back. What
+            // PasteGate wrote itself is this share or an approved delivery,
+            // which landed late. It goes only over the count that it expects, so
+            // a copy of the user is never under it.
+            .filter(|change| change.origin == Origin::Local && !change.types.is_empty())
             .map(|change| Exposed {
                 withdrawn: self.withdraw_copy(gates, change.count, options),
                 change,
@@ -203,19 +206,34 @@ impl Clipboard {
             return Err(Error::Changed);
         }
         let item = self.snapshot(arrival.count, options);
-        let nothing = Snapshot::new(Vec::new());
-        let put_back = match self.write_over(Some(arrival.count), earlier.unwrap_or(&nothing)) {
-            Ok(written) => Ok(PutBack::Earlier(written)),
-            Err(Error::Changed) => Ok(PutBack::NewerCopy),
-            Err(error) => Err(error),
-        };
+        let put_back = self.discard(arrival, earlier);
         Ok(Held { item, put_back })
     }
 
-    /// Puts a held item on the clipboard. It replaces what is there. While the
+    /// Takes an incoming item off the clipboard without reading it, for an item
+    /// that must not cross. `earlier` is as for [`Clipboard::hold`].
+    ///
+    /// The gap of [`Clipboard::share`] is here as well. A copy made in the few
+    /// microseconds between the last check and our write is lost, and it is not
+    /// reported. One made in the middle of our write stays, and then `earlier`
+    /// is not put back. [`Change::after_clear`] of that copy tells it.
+    pub fn discard(&self, arrival: &Change, earlier: Option<&Snapshot>) -> Result<PutBack> {
+        if arrival.origin != Origin::Remote {
+            return Err(Error::NotRemote);
+        }
+        let nothing = Snapshot::new(Vec::new());
+        match self.write_over(Some(arrival.count), earlier.unwrap_or(&nothing)) {
+            Ok(written) => Ok(PutBack::Earlier(written)),
+            Err(Error::Changed) => Ok(PutBack::NewerCopy),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Puts a held item on the clipboard. It replaces only the copy `expected`,
+    /// so a newer one stays, and the answer is [`Error::Changed`]. While the
     /// outgoing gate is open, macOS may offer it to the other devices.
-    pub fn deliver(&self, item: &Snapshot) -> Result<Written> {
-        self.write(item)
+    pub fn deliver(&self, expected: isize, item: &Snapshot) -> Result<Written> {
+        self.write_over(Some(expected), item)
     }
 }
 
@@ -259,7 +277,9 @@ fn gates_closed(gates: &Gates) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::process::{Command, Stdio};
     use std::time::Instant;
 
     use super::*;
@@ -290,7 +310,7 @@ mod tests {
         gates.set(Direction::Outgoing, Gate::Closed).unwrap();
         let mut during = None;
         let report = clipboard
-            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
+            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, |_| {
                 during = Some(gates.gate(Direction::Outgoing));
             })
             .unwrap();
@@ -298,6 +318,63 @@ mod tests {
         assert_eq!(gates.gate(Direction::Outgoing), Gate::Closed);
         assert_eq!(report.exposed, None);
         assert_eq!(content(&clipboard).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn discard_never_reads_the_item() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.other_app().write(&remote("incoming")).unwrap();
+        let arrival = clipboard.current();
+        clipboard.set_access(Access::Denied);
+        let put_back = clipboard.discard(&arrival, Some(&text("earlier")));
+        clipboard.set_access(Access::Allowed);
+        assert!(matches!(put_back, Ok(PutBack::Earlier(_))));
+        assert_eq!(content(&clipboard).as_deref(), Some("earlier"));
+    }
+
+    /// Another process copies "newer" as soon as the clipboard changes.
+    fn copy_after_the_next_change(clipboard: &Clipboard) -> std::process::Child {
+        let script = format!(
+            r#"ObjC.import("AppKit");
+            const board = $.NSPasteboard.pasteboardWithName("{}");
+            const before = board.changeCount;
+            const ready = $("ready\n").dataUsingEncoding($.NSUTF8StringEncoding);
+            $.NSFileHandle.fileHandleWithStandardOutput.writeData(ready);
+            for (let i = 0; i < 5000 && board.changeCount == before; i++) delay(0.002);
+            board.clearContents;
+            board.setStringForType("newer", "public.utf8-plain-text");"#,
+            clipboard.pasteboard().name(),
+        );
+        let mut child = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", &script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        let output = child.stdout.as_mut().unwrap();
+        BufReader::new(output).read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n");
+        child
+    }
+
+    #[test]
+    fn a_copy_of_another_process_inside_our_write_stays_as_it_is() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.other_app().write(&remote("incoming")).unwrap();
+        let arrival = clipboard.current();
+        let mut other = copy_after_the_next_change(&clipboard);
+        clipboard.pause_inside_writes(Duration::from_secs(1));
+        // macOS itself refuses our content, because the clipboard is no longer
+        // ours. So nothing old goes over the newer copy or next to it.
+        let put_back = clipboard.discard(&arrival, Some(&text("earlier")));
+        assert!(other.wait().unwrap().success());
+        assert_eq!(put_back, Ok(PutBack::NewerCopy));
+        assert_eq!(clipboard.count(), arrival.count + 2);
+        let now = clipboard.snapshot(clipboard.count(), OPTIONS).unwrap();
+        assert_eq!((now.items().len(), now.text()), (1, Some("newer")));
+        let change = clipboard.current();
+        assert_eq!(change.origin, Origin::Local);
+        assert!(change.after_clear && !change.after_own);
     }
 
     #[test]
@@ -311,7 +388,7 @@ mod tests {
         let mut opened = None;
         let share = |opened: &mut Option<Duration>| {
             let count = clipboard.count();
-            clipboard.share_while(&gates, count, &text("one"), OPTIONS, || {
+            clipboard.share_while(&gates, count, &text("one"), OPTIONS, |_| {
                 *opened = Some(copied.elapsed());
             })
         };
@@ -344,7 +421,7 @@ mod tests {
                 if quiet.is_zero() {
                     copy.join().unwrap();
                 }
-                clipboard.share_while(&gates, approved, &text("one"), OPTIONS, || {
+                clipboard.share_while(&gates, approved, &text("one"), OPTIONS, |_| {
                     panic!("the gate opened over a copy that nobody approved")
                 })
             });
@@ -386,7 +463,7 @@ mod tests {
     fn share_closes_the_gate_after_a_panic() {
         let (gates, clipboard) = (TestGates::new(), TestClipboard::new());
         let result = catch_unwind(AssertUnwindSafe(|| {
-            clipboard.share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
+            clipboard.share_while(&gates, clipboard.count(), &text("one"), OPTIONS, |_| {
                 panic!("on purpose")
             })
         }));
@@ -424,7 +501,7 @@ mod tests {
         let user = clipboard.other_app();
         let mut user_count = 0;
         let report = clipboard
-            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
+            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, |_| {
                 user_count = user.write(&text("private")).unwrap().count;
             })
             .unwrap();
@@ -441,11 +518,35 @@ mod tests {
     }
 
     #[test]
+    fn a_share_that_lands_after_it_gave_up_is_not_exposed() {
+        let (gates, mut clipboard) = (TestGates::new(), TestClipboard::new());
+        clipboard.delay_writes(Duration::from_millis(3_200));
+        let before = clipboard.count();
+        let report = clipboard
+            .share_while(&gates, before, &text("one"), OPTIONS, |written| {
+                assert_eq!(written, &Err(Error::WriteStillRunning));
+                let start = Instant::now();
+                while clipboard.is_writing() {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .unwrap();
+        // It counts one further than the copy that it replaced. The app relies
+        // on that to know a late write.
+        assert_eq!(clipboard.count(), before + 1);
+        assert_eq!(clipboard.current().origin, Origin::Own);
+        assert_eq!(report.exposed, None);
+        assert_eq!(content(&clipboard).as_deref(), Some("one"));
+        assert_eq!(gates.gate(Direction::Outgoing), Gate::Closed);
+    }
+
+    #[test]
     fn a_remote_arrival_during_a_share_is_left_alone() {
         let (gates, clipboard) = (TestGates::new(), TestClipboard::new());
         let phone = clipboard.other_app();
         let report = clipboard
-            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, || {
+            .share_while(&gates, clipboard.count(), &text("one"), OPTIONS, |_| {
                 phone.write(&remote("two")).unwrap();
             })
             .unwrap();
@@ -481,8 +582,23 @@ mod tests {
         assert_eq!(clipboard.current().origin, Origin::Own);
         let item = held.item.unwrap();
         assert_eq!(item, remote("incoming"));
-        clipboard.deliver(&item).unwrap();
+        clipboard.deliver(clipboard.count(), &item).unwrap();
         assert_eq!(content(&clipboard).as_deref(), Some("incoming"));
+    }
+
+    #[test]
+    fn a_delivery_never_replaces_a_copy_that_came_while_it_waited() {
+        let mut clipboard = TestClipboard::new();
+        clipboard.write(&text("earlier")).unwrap();
+        clipboard.delay_writes(Duration::from_millis(300));
+        let expected = clipboard.count();
+        thread::scope(|scope| {
+            let delivery = scope.spawn(|| clipboard.deliver(expected, &remote("incoming")));
+            thread::sleep(Duration::from_millis(100));
+            clipboard.other_app().write(&text("newer")).unwrap();
+            assert_eq!(delivery.join().unwrap(), Err(Error::Changed));
+        });
+        assert_eq!(content(&clipboard).as_deref(), Some("newer"));
     }
 
     #[test]
@@ -535,7 +651,8 @@ mod tests {
         let held = clipboard
             .hold(&clipboard.current(), Some(&text("earlier")), options)
             .unwrap();
-        assert!(start.elapsed() < Duration::from_secs(1));
+        // The put-back waits for the read that hangs, but not for long.
+        assert!(start.elapsed() < Duration::from_secs(3));
         assert_eq!(held.item, Err(Error::TimedOut(options.timeout)));
         assert_eq!(content(&clipboard).as_deref(), Some("earlier"));
         thread::sleep(Duration::from_millis(2200));

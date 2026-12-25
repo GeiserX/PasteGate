@@ -44,8 +44,9 @@ pub struct Marks {
 pub struct AppId(String);
 
 impl AppId {
-    pub(crate) fn new(bundle_id: String) -> Self {
-        Self(bundle_id)
+    /// Wraps a bundle id.
+    pub fn new(bundle_id: impl Into<String>) -> Self {
+        Self(bundle_id.into())
     }
 
     /// The bundle id.
@@ -82,6 +83,14 @@ pub struct Change {
     pub source_app: Option<AppId>,
     /// Every content type on the clipboard.
     pub types: Vec<String>,
+    /// Whether the copy right before this one was a write of this process. A
+    /// [`Watcher`](crate::Watcher) can miss that one, when this one came soon
+    /// after it. A refused write does not count.
+    pub after_own: bool,
+    /// Whether this process cleared the clipboard right before this copy, for a
+    /// write whose content did not get there. So what that write replaced is
+    /// gone, and nobody but this process took it away.
+    pub after_clear: bool,
 }
 
 pub(crate) fn is_remote(types: &[String]) -> bool {

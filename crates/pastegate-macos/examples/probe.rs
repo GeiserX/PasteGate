@@ -14,6 +14,8 @@
 //! | `text T`, `share T`, `withdraw` | writes, shares or takes back a transient text |
 //! | `interrupt T1 T2` | shares T1 while another app copies T2 |
 //! | `big N` | writes N bytes of text |
+//! | `image` | writes a transient picture of 1 pixel |
+//! | `content` | the types and sizes of what is on the clipboard now |
 //! | `has T SECONDS` | waits for exactly this text: `yes` or `no` |
 //! | `arrival SECONDS` | waits for a remote arrival and reads only its types |
 //! | `hold SECONDS MS` | waits for a remote arrival and holds it, with a read timeout |
@@ -44,6 +46,15 @@ mod mac {
     };
 
     type Answer = Result<String, Box<dyn Error>>;
+
+    /// One pixel.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0xd, 0xa, 0x1a, 0xa, 0x0, 0x0, 0x0, 0xd, 0x49, 0x48, 0x44, 0x52,
+        0x0, 0x0, 0x0, 0x1, 0x0, 0x0, 0x0, 0x1, 0x8, 0x6, 0x0, 0x0, 0x0, 0x1f, 0x15, 0xc4, 0x89,
+        0x0, 0x0, 0x0, 0xd, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f,
+        0x0, 0x5, 0x0, 0x1, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x0, 0x0, 0x0, 0x0, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
 
     struct Probe {
         clipboard: Clipboard,
@@ -111,6 +122,20 @@ mod mac {
                     let text = "PasteGate test. ".repeat(bytes.parse::<usize>()?.div_ceil(16));
                     format!("{:?}", self.clipboard.write(&transient(&text))?)
                 }
+                ["image"] => {
+                    let picture = Snapshot::new(vec![
+                        Item::new()
+                            .with("public.png", PNG)
+                            .with("org.nspasteboard.TransientType", ""),
+                    ]);
+                    format!("{:?}", self.clipboard.write(&picture)?)
+                }
+                ["content"] => {
+                    let change = self.clipboard.current();
+                    let content = self.clipboard.snapshot(change.count, options)?;
+                    let origin = change.origin;
+                    format!("{origin:?} {:?} {content:?}", content.kind())
+                }
                 ["share", text] => {
                     let shared = transient(text);
                     let start = Instant::now();
@@ -158,7 +183,7 @@ mod mac {
                 )?,
                 ["deliver"] => {
                     let written = use_up(&mut self.held, "nothing is held", |held| {
-                        Ok(self.clipboard.deliver(held)?)
+                        Ok(self.clipboard.deliver(self.clipboard.count(), held)?)
                     })?;
                     format!("{written:?}")
                 }
