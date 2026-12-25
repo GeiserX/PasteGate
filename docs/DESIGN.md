@@ -92,7 +92,7 @@ policy = "never"             # required
 - An unknown key is an error. So is a rule without a condition, and a rule whose conditions exclude each other, such as `kind = "image"` with a `pattern`.
 - On the first run PasteGate writes the file with the default preset. If the file disappears later, that counts as an invalid file.
 - A write replaces the whole file in one step and keeps the user's comments. Two writers take turns with a lock file, `config.toml.lock`. If `config.toml` is a symbolic link, the lock is next to the real file.
-- The timed windows are kept in a separate file, `state.toml`. If it is damaged, or if one of its windows is impossible, there are no windows. After the user closes a window, the app must save this file before it enforces the policies again. If the app stops before the save, a restart in the same boot opens the window again until its original end. If the save fails, the app must say so and try again.
+- The timed windows are kept in a separate file, `state.toml`. If it is damaged, or if one of its windows is impossible, there are no windows. After the user closes a window, the app must save this file before it enforces the policies again. If the app stops before the save, a restart in the same boot opens the window again until its original end. If the save fails, the app must say so and try again. The answer to `pastegate close` says whether the end is saved.
 
 Ready-made presets: *From iPhone only* (default), *To iPhone only*, *Ask both ways*, *Everything*, *Nothing*. A preset sets the two default policies and leaves the rules and the other settings alone.
 
@@ -163,7 +163,7 @@ Measured between two Macs with macOS 26:
 ### What PasteGate cannot prevent
 
 - An incoming copy can be pasted for a moment, until PasteGate has taken it off the clipboard. For a held copy this lasts until its download ends.
-- A copy made while the gate is open for another one can cross. That is 0.3 seconds plus the time of the write, so up to 3.3 seconds when macOS is slow. PasteGate takes it back, and shows a warning.
+- A copy made while the gate is open for another one can cross. That is 0.3 seconds plus the time of the write, so up to 3.3 seconds when macOS is slow. PasteGate takes it back, and shows a warning, also when that worked, because a device that already read the copy keeps it.
 - If the process is killed in that time, the outgoing gate stays open until the next start.
 - After a kill at any other time, the outgoing gate stays closed until the next start or `pastegate reset`.
 - The clipboard is empty after a removed arrival when the earlier content is not known. That is the case when macOS refuses the read, or when the earlier content came from another device before PasteGate started.

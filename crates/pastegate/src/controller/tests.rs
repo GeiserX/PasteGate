@@ -43,6 +43,10 @@ struct World {
     late_write: Option<(u64, Snapshot)>,
     /// Too many earlier writes wait, so no new one starts.
     writes_full: bool,
+    /// What the running share writes.
+    shared: Option<Snapshot>,
+    /// How taking back an exposed copy ends, if not with a new write.
+    withdrawal: Option<Result<Withdrawal, Error>>,
     /// A delivery writes at once, and its job ends after this time.
     delivery: u64,
     delivered: Option<Result<Written, Error>>,
@@ -95,6 +99,8 @@ impl World {
             busy: None,
             late_write: None,
             writes_full: false,
+            shared: None,
+            withdrawal: None,
             delivery: 0,
             delivered: None,
             seen: BTreeSet::new(),
@@ -175,6 +181,7 @@ impl World {
                 assert!(self.ms - self.changed_at >= LOOKS_FOR, "started too early");
                 self.gates.outgoing = Gate::Open;
                 let content = self.content.clone();
+                self.shared = Some(content.clone());
                 self.put(Origin::Own, content);
                 self.ms + 300
             }
@@ -258,18 +265,18 @@ impl World {
                 self.gates.outgoing = Gate::Closed;
                 let exposed = (self.count != count + 1).then(|| {
                     let change = self.current();
-                    let content = self.content.clone();
-                    let count = self.put(Origin::Own, content);
-                    Exposed {
-                        change,
-                        withdrawn: Ok(Withdrawal::Rewritten {
+                    let withdrawn = self.withdrawal.take().unwrap_or_else(|| {
+                        let content = self.content.clone();
+                        let count = self.put(Origin::Own, content);
+                        Ok(Withdrawal::Rewritten {
                             written: Written { count },
                             losses: Vec::new(),
-                        }),
-                    }
+                        })
+                    });
+                    Exposed { change, withdrawn }
                 });
                 Outcome::Shared {
-                    content: self.content.clone(),
+                    content: self.shared.take().expect("begun"),
                     report: ShareReport {
                         written: Ok(Written { count: count + 1 }),
                         exposed,
@@ -814,6 +821,44 @@ fn a_copy_made_during_a_share_is_decided_on_its_own() {
     assert_eq!(test.world.borrow().origin, Origin::Own, "written again");
     assert_eq!(test.gates().1, Gate::Closed);
     assert_eq!(test.wait_of(Direction::Outgoing), Some(Wait::Command));
+}
+
+#[test]
+fn a_copy_exposed_during_a_share_is_never_silent() {
+    for (withdrawal, says) in [
+        (None, "PasteGate took it back."),
+        (Some(Ok(Withdrawal::Replaced)), "A newer copy replaced it."),
+        (
+            Some(Err(Error::WriteNotStarted)),
+            "PasteGate could not take it back",
+        ),
+    ] {
+        let mut test = Test::new("always", "manual");
+        test.copy("allowed");
+        test.run(2_000);
+        test.command(Command::Share { copy: None }).unwrap();
+        while test.gates().1 == Gate::Closed {
+            test.run(STEP);
+        }
+        test.run(100);
+        assert_eq!(test.status().problems, Vec::<String>::new());
+        test.world.borrow_mut().withdrawal = withdrawal;
+        test.copy("private");
+        test.run(1_000);
+        let problems = test.status().problems;
+        assert_eq!(problems.len(), 1, "{says} {problems:?}");
+        assert!(problems[0].contains("may have reached"), "{problems:?}");
+        assert!(problems[0].contains(says), "{problems:?}");
+
+        // The next copy does not hide it at once, but it does not stay forever.
+        test.copy("soon after");
+        test.run(1_000);
+        assert_eq!(test.status().problems, problems);
+        test.run(60_000);
+        test.copy("much later");
+        test.run(1_000);
+        assert_eq!(test.status().problems, Vec::<String>::new());
+    }
 }
 
 #[test]
@@ -1453,7 +1498,9 @@ fn a_window_that_could_not_be_saved_is_shown_and_saved_later() {
     // A folder with this name cannot be replaced by a file.
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
-    test.command(Command::End { direction: None }).unwrap();
+    let answer = test.command(Command::End { direction: None }).unwrap();
+    assert!(answer.contains("could not be saved"), "{answer}");
+    assert!(answer.contains("can open again"), "{answer}");
     assert_eq!(test.gates(), (Gate::Closed, Gate::Closed), "closed anyway");
     test.run(3_000);
     let problems = test.status().problems;
@@ -1468,6 +1515,8 @@ fn a_window_that_could_not_be_saved_is_shown_and_saved_later() {
     std::fs::write(&file, window_open).unwrap();
     test.run(1_500);
     assert_eq!(test.status().problems, Vec::<String>::new());
+    let answer = test.command(Command::End { direction: None }).unwrap();
+    assert_eq!(answer, "the timed window is over, and this is saved for a restart");
     test.kill();
     test.launch();
     assert!(test.status().outgoing.window_ends_ms.is_none());

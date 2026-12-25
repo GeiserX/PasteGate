@@ -801,21 +801,23 @@ impl<M: Mac, S: Screen> Controller<M, S> {
     }
 
     /// Somebody made a copy while the outgoing gate was open for another one.
+    /// Taking it back ends the offer, but a device that read it keeps it.
     fn exposed(&mut self, now: Now, mut change: Change, withdrawn: Result<Withdrawal, Error>) {
+        let after = match &withdrawn {
+            Ok(Withdrawal::Rewritten { .. }) => "PasteGate took it back".to_owned(),
+            Ok(Withdrawal::Replaced) => "A newer copy replaced it".to_owned(),
+            Err(error) => format!("PasteGate could not take it back: {}", why(error)),
+        };
+        self.leak_seen = Some(now.mono);
+        self.problems.insert(
+            Topic::Leak,
+            format!("A copy made during a share may have reached your other devices. {after}."),
+        );
         match withdrawn {
             Ok(Withdrawal::Rewritten { written, .. }) => change.count = written.count,
             // The newer one is reported on its own.
             Ok(Withdrawal::Replaced) => return,
-            Err(error) => {
-                self.leak_seen = Some(now.mono);
-                self.problems.insert(
-                    Topic::Leak,
-                    format!(
-                        "A copy made during a share may have reached your other devices: {}.",
-                        why(&error)
-                    ),
-                );
-            }
+            Err(_) => {}
         }
         self.last = Last {
             count: self.last.count.max(change.count),
@@ -1290,7 +1292,12 @@ impl<M: Mac, S: Screen> Controller<M, S> {
                 for direction in some_or_both(direction) {
                     self.feed(now, Event::CloseWindow(direction));
                 }
-                Ok("the timed window is over".to_owned())
+                // It is over in any case. The file decides after a restart.
+                Ok(if self.unsaved.is_none() {
+                    "the timed window is over, and this is saved for a restart".to_owned()
+                } else {
+                    "the timed window is over, but this could not be saved yet, and PasteGate tries again. If it restarts before that, the window can open again. See: pastegate status".to_owned()
+                })
             }
             Command::Share { copy } => self.release(now, Direction::Outgoing, copy),
             Command::Accept { copy } => self.release(now, Direction::Incoming, copy),
